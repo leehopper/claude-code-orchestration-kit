@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -443,7 +444,9 @@ class GauntletReviewTest(unittest.TestCase):
     def test_missing_gh_binary_is_a_setup_error_not_a_traceback(self):
         bin_dir = self.env["PATH"].split(os.pathsep)[0]
         os.remove(os.path.join(bin_dir, "gh"))
-        proc = self.run_script(["42", "--out", self.out_dir])
+        os.symlink(shutil.which("git"), os.path.join(bin_dir, "git"))
+        # Only the stub directory, so a gh installed on this machine is not found.
+        proc = self.run_script(["42", "--out", self.out_dir], env_overrides={"PATH": bin_dir})
         self.assertEqual(proc.returncode, 2)
         self.assertIn("cannot run gh", proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
