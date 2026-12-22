@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Headless launcher for code-gauntlet on a pull request or branch.
+
+Optional: it needs the code-gauntlet plugin
+(https://github.com/liatrio-labs/claude-code-gauntlet). It runs that plugin's
+`/code-gauntlet:code-gauntlet` skill headless on Sonnet at low effort in the
+child's default permission mode. The plugin sets its own agents' models, so
+the parent stays cheap; that model and effort are fixed here and neither is a
+flag: there is no --model option, and a test asserts "fable" never appears
+in the built command. The child gets no --permission-mode and no
+--allowedTools; its permissions follow the environment it runs in, same as
+any other headless code-gauntlet call.
+
+This launcher refuses to run from inside a headless gauntlet run itself
+(CODE_GAUNTLET_HEADLESS already set): the child follows AGENTS.md and runs the
+/code-gauntlet:code-gauntlet skill directly instead of recursing.
+
+Usage:
+  gauntlet-review <pr-number|branch> [--repo-dir DIR] [--out DIR]
+                   [--comment] [--timeout SECONDS] [--print-command]
+
+--out defaults to $OKIT_STATE_DIR/gauntlet/<repo-name>/<target>-<UTC timestamp>/
+(OKIT_STATE_DIR defaults to ~/.claude/orchestration-state -- gauntlet output is
+per-machine state, never committed to the repo). --print-command prints the
+command and env changes and exits 0 without running anything -- no `gh` call
+either, so it still works offline or outside a gh-authenticated repo.
+
+Before launching the child against a PR number, this asks `gh` whether that
+PR is a draft. A draft is refused rather than launched: the code-gauntlet
+skill's draft-eligibility gate asks a question ("do you want me to
+proceed?") that nobody answers headless (claude-code-gauntlet#357), so a
+headless run against a draft used to exit 0 with no report -- a silent
+non-review that looked like a successful one. Remove this check once that
+upstream issue ships a headless-safe gate. A branch target skips this check:
+the skill's draft gate only fires on PR targets, and `gh pr view <branch>`
+fails for a branch with no PR of its own, which is not a draft state.
+
+A child that exits 0 but leaves no report file behind is also treated as a
+failed review (the same silent-non-review shape), not as a success.
+
+Exit code: the child's exit code (0 on success; 1 if the child exited 0 but
+left no report file -- summary carries "review": "missing_report"), 124 on
+timeout, 2 on usage, setup error, the recursion guard, or a draft PR (or an
+unreadable `gh` answer about draft status).
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+# --- Fixed in one place, never overridable from the CLI. ---
+MODEL = "sonnet"
+EFFORT = "low"
+
+SKILL_COMMAND = "code-gauntlet:code-gauntlet"
+DEFAULT_TIMEOUT_S = 5400
+# Vars a parent Claude Code session leaves in its own environment that must not
+# leak into the child session (session id, auth, base URL, subagent-model
+# overrides, ...). CLAUDECODE has no trailing underscore.
+STRIP_EXACT = {"CLAUDECODE"}
+STRIP_PREFIXES = ("CLAUDE_", "ANTHROPIC_")
+
+_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+_PR_NUMBER = re.compile(r"^[0-9]+$")
+_GIT_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def _slug(value):
+    return _UNSAFE.sub("-", value).strip("-") or "target"
+
+
+def valid_target(value):
+    """A PR number (all digits) or a plain git ref: no spaces, quotes or leading dash."""
+    return bool(_PR_NUMBER.match(value) or _GIT_REF.match(value))
+
+
+def strip_parent_env(env):
+    """Drop CLAUDECODE/CLAUDE_*/ANTHROPIC_* so the child gets a clean session."""
+    out = {}
+    for key, value in env.items():
+        if key in STRIP_EXACT or key.startswith(STRIP_PREFIXES):
+            continue
+        out[key] = value
+    return out
+
+
+def build_env(base_env, comment):
+    env = strip_parent_env(base_env)
+    # Headless Phase 3 can legitimately run past the CLI's default 600s
+    # background-wait ceiling; 0 waits unbounded, so --timeout below is the
+    # only bound. (references/headless-mode.md, "Phase 3 wait".)
+    env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
+    env["CODE_GAUNTLET_HEADLESS"] = "1"
+    if not comment:
+        env["CODE_GAUNTLET_DELIVERY"] = "markdown"
+        env["CODE_GAUNTLET_POST_MODE"] = "dry-run"
+    # With --comment, delivery and post-mode are left unset; comment posting
+    # then follows the plugin's own defaults.
+    return env
+
+
+def build_prompt(target):
+    return f"/{SKILL_COMMAND} {target}"
+
+
+def build_command(target):
+    return [
+        "claude",
+        "-p",
+        build_prompt(target),
+        "--model",
+        MODEL,
+        "--effort",
+        EFFORT,
+        "--output-format",
+        "json",
+    ]
+
+
+def check_draft(repo_dir, target):
+    """Ask gh whether <target> is a draft PR.
+
+    Only meaningful for a PR-number target; a branch target skips this
+    check entirely (the code-gauntlet skill's draft gate only fires on PR
+    targets, and `gh pr view <branch>` fails with "no pull requests found"
+    for a branch that has no PR of its own, which is not a draft state).
+
+    Returns (is_draft, error_message). error_message is set (and is_draft is
+    None) when gh fails or its output isn't the expected JSON -- callers must
+    not launch on an unknown draft state.
+
+    TODO(claude-code-gauntlet#357): drop this once the code-gauntlet skill's
+    draft-eligibility gate stops asking a question a headless run can't
+    answer.
+    """
+    if not _PR_NUMBER.match(str(target)):
+        return False, None
+    try:
+        proc = subprocess.run(
+            ["gh", "pr", "view", str(target), "--json", "isDraft"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except OSError as exc:
+        return None, f"gauntlet-review: cannot run gh: {exc}"
+    except subprocess.TimeoutExpired:
+        return None, f"gauntlet-review: gh pr view timed out for {target!r}"
+    if proc.returncode != 0:
+        return None, (
+            f"gauntlet-review: gh pr view failed for {target!r}: "
+            f"{proc.stderr.strip()}"
+        )
+    unexpected = (
+        f"gauntlet-review: unexpected gh output for {target!r}: "
+        f"{proc.stdout.strip()!r}"
+    )
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None, unexpected
+    is_draft = payload.get("isDraft") if isinstance(payload, dict) else None
+    if not isinstance(is_draft, bool):
+        return None, unexpected
+    return is_draft, None
+
+
+def git_toplevel(repo_dir):
+    proc = subprocess.run(
+        ["git", "-C", repo_dir or ".", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip()
+
+
+def default_out_dir(repo_dir, target):
+    state_dir = os.environ.get("OKIT_STATE_DIR") or os.path.expanduser(
+        "~/.claude/orchestration-state"
+    )
+    repo_name = os.path.basename(repo_dir.rstrip("/")) or "repo"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return os.path.join(state_dir, "gauntlet", repo_name, f"{_slug(str(target))}-{stamp}")
+
+
+def find_artifact(out_dir, pattern, min_mtime=None):
+    """Return the newest file matching pattern in out_dir.
+
+    With min_mtime set, a file older than that (mtime, minus a 1s buffer for
+    filesystem clock resolution) is ignored -- otherwise a report left over
+    from an earlier run in a reused --out directory would make a run that
+    produced no new report look like a success (the same silent-non-review
+    shape the draft check guards against).
+    """
+    matches = sorted(glob.glob(os.path.join(out_dir, pattern)))
+    if min_mtime is not None:
+        matches = [m for m in matches if os.path.getmtime(m) >= min_mtime - 1.0]
+    return matches[-1] if matches else None
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="gauntlet-review",
+        description="Run code-gauntlet headlessly against a PR or branch.",
+    )
+    parser.add_argument("target", help="PR number (or branch name) to review")
+    parser.add_argument("--repo-dir", default=None, help="Default: the current git toplevel")
+    parser.add_argument("--out", default=None)
+    parser.add_argument(
+        "--comment",
+        action="store_true",
+        help="Allow the run to post PR comments "
+             "(delivery and post-mode then follow the plugin's own defaults)",
+    )
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S)
+    parser.add_argument("--print-command", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if os.environ.get("CODE_GAUNTLET_HEADLESS"):
+        print(
+            "gauntlet-review: already inside a headless gauntlet run; "
+            "run the /code-gauntlet:code-gauntlet skill directly",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not valid_target(args.target):
+        print(json.dumps({"error": f"invalid target: {args.target!r}"}))
+        return 2
+
+    repo_dir = git_toplevel(args.repo_dir)
+    if repo_dir is None:
+        print(json.dumps({"error": f"not a git repository: {args.repo_dir or os.getcwd()}"}))
+        return 2
+
+    out_dir = args.out or default_out_dir(repo_dir, args.target)
+    cmd = build_command(args.target)
+    env = build_env(os.environ, args.comment)
+    env["CODE_GAUNTLET_OUTPUT_DIR"] = out_dir
+
+    if args.print_command:
+        env_set = {
+            "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"],
+            "CODE_GAUNTLET_HEADLESS": env["CODE_GAUNTLET_HEADLESS"],
+            "CODE_GAUNTLET_OUTPUT_DIR": env["CODE_GAUNTLET_OUTPUT_DIR"],
+        }
+        if not args.comment:
+            env_set["CODE_GAUNTLET_DELIVERY"] = env["CODE_GAUNTLET_DELIVERY"]
+            env_set["CODE_GAUNTLET_POST_MODE"] = env["CODE_GAUNTLET_POST_MODE"]
+        print(
+            json.dumps(
+                {
+                    "command": cmd,
+                    "cwd": repo_dir,
+                    "out_dir": out_dir,
+                    "env_removed": sorted(STRIP_PREFIXES) + sorted(STRIP_EXACT),
+                    "env_set": env_set,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    is_draft, draft_err = check_draft(repo_dir, args.target)
+    if draft_err:
+        print(draft_err, file=sys.stderr)
+        return 2
+    if is_draft:
+        print(
+            f"gauntlet-review: PR {args.target} is a draft; the code-gauntlet "
+            "skill's draft gate stops a headless run (claude-code-gauntlet#357). "
+            f"Mark it ready with: gh pr ready {args.target}",
+            file=sys.stderr,
+        )
+        return 2
+
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "cmd.txt"), "w") as handle:
+        handle.write(shlex.join(cmd) + "\n")
+
+    run_start_wall = time.time()
+    start = time.monotonic()
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=args.timeout,
+            check=False,
+        )
+        exit_code = proc.returncode
+        stdout = proc.stdout
+        stderr = proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        exit_code = 124
+        # On POSIX a TimeoutExpired carries raw bytes even under text=True.
+        stdout = exc.stdout or ""
+        stderr = exc.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        stderr += f"\ngauntlet-review: timed out after {args.timeout}s\n"
+    wall_seconds = time.monotonic() - start
+
+    with open(os.path.join(out_dir, "result.json"), "w") as handle:
+        handle.write(stdout)
+    with open(os.path.join(out_dir, "stderr.txt"), "w") as handle:
+        handle.write(stderr)
+
+    result = {}
+    if not timed_out:
+        try:
+            result = json.loads(stdout) if stdout.strip() else {}
+        except json.JSONDecodeError:
+            result = {}
+
+    session_id = result.get("session_id") if isinstance(result, dict) else None
+    if isinstance(session_id, str) and session_id:
+        with open(os.path.join(out_dir, "session.json"), "w") as handle:
+            json.dump({"session_id": session_id}, handle)
+
+    summary = {
+        "exit_code": exit_code,
+        "wall_seconds": round(wall_seconds, 3),
+        "out_dir": out_dir,
+        "report_path": find_artifact(out_dir, "code-gauntlet-report-*.md", run_start_wall),
+        "findings_path": find_artifact(out_dir, "code-gauntlet-findings-*.json", run_start_wall),
+    }
+    if "total_cost_usd" in result:
+        summary["total_cost_usd"] = result["total_cost_usd"]
+    if "modelUsage" in result:
+        summary["modelUsage"] = result["modelUsage"]
+    if timed_out:
+        summary["timed_out"] = True
+    elif exit_code == 0:
+        if summary["report_path"] is None:
+            summary["review"] = "missing_report"
+            print(
+                f"gauntlet-review: child exited 0 but no report was found in {out_dir} "
+                "(claude-code-gauntlet#357: the draft gate can also cause this on a "
+                "draft PR)",
+                file=sys.stderr,
+            )
+            exit_code = 1
+            summary["exit_code"] = exit_code
+        else:
+            summary["review"] = "ok"
+
+    print(json.dumps(summary))
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

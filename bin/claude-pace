@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Read the status line's weekly meter without querying a vendor or reading credentials."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+
+def pace(sample, now):
+    unknown = dict(observed_at=None, used_percentage=None, resets_at=None,
+                   linear_percentage=None, state="unknown")
+    try:
+        at = sample["at"]
+        week = sample["rate_limits"]["seven_day"]
+        used, reset = week["used_percentage"], week["resets_at"]
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in (at, used, reset)):
+            return unknown
+        if not (0 <= now - at <= 900 and 0 <= used <= 100 and now < reset):
+            return unknown
+        linear = max(0, min(100, 100 * (now - (reset - 604800)) / 604800))
+        return dict(observed_at=at, used_percentage=used, resets_at=reset,
+                    linear_percentage=linear, state="ahead" if used > linear else "on_pace")
+    except (KeyError, TypeError, OverflowError):
+        return unknown
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", nargs="?", default=os.environ.get("CLAUDE_PACE_FILE",
+                                                               "~/.claude/plan-meter.json"))
+    parser.add_argument("--stdin", action="store_true")
+    args = parser.parse_args(argv)
+    now = time.time()
+    try:
+        if args.stdin:
+            sample = json.load(sys.stdin)
+            if isinstance(sample, dict):
+                sample = {"at": sample.get("at", now), "rate_limits": sample.get("rate_limits", sample)}
+        else:
+            sample = json.loads(Path(args.path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        sample = None
+    result = pace(sample, now)
+    path = Path(os.environ.get("OKIT_STATE_DIR") or "~/.claude/orchestration-state").expanduser()
+    path = path / "claude-pace.json"
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+        previous = pace({"at": previous["observed_at"], "rate_limits": {"seven_day": previous}}, now)
+        if (result["state"] != "unknown" and previous["state"] != "unknown"
+                and previous["resets_at"] > result["resets_at"]):
+            result = previous
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".claude-pace-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(result, handle, allow_nan=False)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    print("CLAUDE-PACE {state} used={used_percentage} linear={linear_percentage} resets={resets_at}".format(
+        **result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

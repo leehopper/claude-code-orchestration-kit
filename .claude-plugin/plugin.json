@@ -1,0 +1,23 @@
+{
+  "name": "orchestration-kit",
+  "displayName": "Orchestration Kit",
+  "version": "0.1.0",
+  "description": "Bring Codex into Claude Code: which model fits each task, a launcher that prices every run, and a budget check before a large batch.",
+  "author": {
+    "name": "Lee Hopper",
+    "url": "https://github.com/leehopper"
+  },
+  "homepage": "https://github.com/leehopper/claude-code-orchestration-kit",
+  "repository": "https://github.com/leehopper/claude-code-orchestration-kit",
+  "license": "Apache-2.0",
+  "keywords": [
+    "claude-code",
+    "claude-code-plugin",
+    "codex",
+    "cost-tracking",
+    "developer-tools",
+    "model-routing",
+    "multi-agent",
+    "subagents"
+  ]
+}

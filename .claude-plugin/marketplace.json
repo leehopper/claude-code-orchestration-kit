@@ -1,0 +1,16 @@
+{
+  "name": "orchestration-kit",
+  "owner": {
+    "name": "Lee Hopper"
+  },
+  "metadata": {
+    "description": "Model routing, launching and cost tracking for Codex beside Claude Code."
+  },
+  "plugins": [
+    {
+      "name": "orchestration-kit",
+      "source": "./",
+      "description": "Bring Codex into Claude Code: which model fits each task, a launcher that prices every run, and a budget check before a large batch."
+    }
+  ]
+}

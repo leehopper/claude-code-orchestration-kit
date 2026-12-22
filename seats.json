@@ -1,0 +1,166 @@
+{
+  "_doc": "The live table: task-kind routing and policy read by the launcher, hooks and budget tools.",
+  "table_version": 1,
+  "plugin": "orchestration-kit",
+  "engine_mode": "both",
+  "engine_modes": {
+    "both": ["codex", "claude"],
+    "claude_only": ["claude"]
+  },
+  "models": {
+    "fable": "claude-fable-5-2",
+    "opus": "claude-opus-5-6",
+    "sonnet": "claude-sonnet-5-6",
+    "haiku": "claude-haiku-5-5",
+    "astra": "gpt-6.3-astra",
+    "sol": "gpt-6.2-sol",
+    "terra": "gpt-6.1-terra",
+    "luna": "gpt-6-luna"
+  },
+  "tiers": {
+    "claude": ["haiku", "sonnet", "opus", "fable"],
+    "codex": ["luna", "terra", "sol", "astra"]
+  },
+  "effort_order": ["low", "medium", "high", "xhigh", "max"],
+  "rules": {
+    "subagent_forbid": [],
+    "never_default_effort": ["max", "ultra"],
+    "workflow_effort_cap": {"opus": "high", "fable": "high"},
+    "agent_tool_aliases": ["sonnet", "opus", "haiku", "fable"]
+  },
+  "notes": {
+    "choose_by": "cost per completed task = rate x tokens x attempts, not rate alone: a cheaper model that needs more rounds or times out can cost more than a dearer one that finishes",
+    "codex_runs_only_from": "a Claude Code session doing work its user asked for, watched or not; never cron, launchd, CI or another scheduler with no session driving it",
+    "auth": "subscription auth only through the vendors' own CLIs (claude, codex). Never a proxy or router on subscription OAuth (LiteLLM, claude-code-router, OpenRouter and similar), never the Agent SDK on subscription OAuth. Bootstrap checks for such config and refuses. The vendors' own wording, read 2026-09-29, is quoted in docs/auth-policy.md.",
+    "subagent_model_force": "emergency lever only: CLAUDE_CODE_SUBAGENT_MODEL=<full id> together with CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1. Both are required; FORCE set to a model id is a no-op and CLAUDE_CODE_SUBAGENT_MODEL alone loses to the call site. When forced, the Agent tool's own schema no longer lists model at all (measured 2026-09-21)",
+    "workflow_effort_cap_reason": "long opus xhigh Workflow agents were seen killed mid-request on Claude Code 2.1.246, so both top models stop at high there until a longer run shows more survives; the Agent tool path is not affected"
+  },
+  "task_kinds": {
+    "read": {
+      "codex": {"model": "terra", "effort": "medium"},
+      "claude": {"model": "haiku", "effort": "medium"},
+      "step_up": {
+        "codex": {"model": "sol", "effort": "high"},
+        "claude": {"model": "sonnet", "effort": "medium"}
+      }
+    },
+    "review": {
+      "codex": {"model": "terra", "effort": "medium"},
+      "claude": {"model": "sonnet", "effort": "medium"},
+      "step_up": {
+        "codex": {"model": "sol", "effort": "medium"},
+        "claude": {"model": "opus", "effort": "medium"}
+      }
+    },
+    "build": {
+      "codex": {"model": "sol", "effort": "high"},
+      "claude": {"model": "sonnet", "effort": "medium"},
+      "step_up": {
+        "codex": {"model": "sol", "effort": "xhigh"},
+        "claude": {"model": "opus", "effort": "medium"}
+      }
+    },
+    "deep_build": {
+      "codex": {"model": "sol", "effort": "high"},
+      "claude": {"model": "opus", "effort": "medium"},
+      "step_up": {
+        "codex": {"model": "sol", "effort": "xhigh"},
+        "claude": {"model": "opus", "effort": "high"}
+      }
+    },
+    "draft": {
+      "codex": {"model": "terra", "effort": "medium"},
+      "claude": {"model": "sonnet", "effort": "medium"},
+      "step_up": {
+        "codex": {"model": "sol", "effort": "high"},
+        "claude": {"model": "opus", "effort": "medium"}
+      }
+    },
+    "judge": {
+      "codex": {"model": "sol", "effort": "xhigh"},
+      "claude": {"model": "opus", "effort": "high"},
+      "step_up": {
+        "codex": null,
+        "claude": null
+      }
+    }
+  },
+  "sizing": {
+    "_note": "Codex credits from the dated card rates over the ledger's full fields; list prices, not a bill",
+    "codex_window": {"credits_per_point": 73, "effective_from": "2026-09-22", "source": "an estimate for a ChatGPT Pro weekly window, not a published figure; set the value for your own plan (docs/how-it-works.md)", "status": "PROVISIONAL"},
+    "history_days": 28,
+    "min_solved_items": 3,
+    "max_excluded_share": 0.2,
+    "pre_fanout_check": "refuse estimate > remaining window; warn estimate > remaining window / days left; estimate from complete chains, insufficient past max_excluded_share unknown-cost chains; require a live meter or an operator reading with a reason, which can only tighten; after a timeout or protocol failure a same-login live reading at most 2 h old may stand in, less approved estimates from 2 h before it",
+    "_status": "PROVISIONAL: one plan's estimate; re-derive it by comparing kit credits with your own meter across one reset interval"
+  },
+  "state_dir": "~/.claude/orchestration-state/ (ledgers, spend data, handoff files; per machine, never in the repo; the repo holds the ledger schema)",
+  "ledger": {
+    "codex_fields": ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cache_write_input_tokens"],
+    "source": "codex exec --json (turn.completed usage); a timeout never writes zero: the row is 'unattributed' until reconciled from the rollout file",
+    "claude_fields": ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"],
+    "claude_source": "session and Workflow journal JSONL, deduped by message.id",
+    "per_attempt": ["seat", "model", "effort", "escalation_reason", "outcome: solved|escalated|timed_out|abandoned"],
+    "report": "cost per solved task by seat",
+    "reconcile": "ccusage optional, warn-only on divergence",
+    "codex_ephemeral": "dropped: rollouts are needed to recover tokens after a timeout. bin/reconcile reads each rollout in place and fills the row. Rollouts are kept for resume for 7 days after a thread's newest attempt, then deleted once all its attempts are attributed"
+  },
+  "handoff": {
+    "decision": "No call count or context size decides a handoff. The session decides at a natural breakpoint; the kit shows the numbers and keeps orchestration state across automatic compaction.",
+    "context_is": "input + cache_creation + cache_read of the session's latest message, deduped by message.id",
+    "compaction": {
+      "_source": "automatic compaction point per model prefix, tokens. Native 1M-window models compact at about 967k; claude-opus-5-6 and claude-sonnet-5-6 at the 400K default auto-compact window, about 367k (code.claude.com/docs/en/model-config, read 2026-09-22 and 2026-12-21). A model with no documented point has no row",
+      "points": {
+        "claude-fable-5-2": 967000,
+        "claude-fable-5-1": 967000,
+        "claude-opus-5-6": 367000,
+        "claude-opus-5": 967000,
+        "claude-sonnet-5-6": 367000,
+        "claude-sonnet-5": 967000
+      }
+    },
+    "at_breakpoint": "after a successful git commit, one informational line: calls, context, headroom to compaction, last call cost, in-flight dispatches",
+    "at_compaction": "snapshot in-flight dispatches before compaction, re-inject after; never block compaction"
+  },
+  "rates": {
+    "_source": "vendor price cards; each dated row names its own source and the day it was read. Codex credit billing has no separate cache-write charge. Append a dated row when a price changes; older rows stay to price older usage",
+    "codex": {
+      "gpt-6.1-terra": {
+        "2026-10-26": {
+          "input": 25,
+          "cached_input": 1.25,
+          "output": 125,
+          "source": "25 credits/API$ x API $1/$0.05/$5; OpenAI model page and launch post, read 2026-10-26",
+          "assumption": "the Codex credit table has no Terra row"
+        }
+      },
+      "gpt-6-astra": {"2026-09-11": {"input": 250, "cached_input": 25, "output": 1250, "source": "learn.chatgpt.com/docs/pricing, read 2026-09-22", "assumption": null}},
+      "gpt-6-sol": {"2026-09-22": {"input": 50, "cached_input": 5, "output": 250, "source": "derived: 25 credits per API dollar, the ratio of every published Codex row (GPT-6 Astra 250 = 25 x $10); API price from developers.openai.com/api/docs/models/gpt-6-sol, read 2026-09-23", "assumption": "the Codex credit table (developers.openai.com/codex/pricing, read 2026-09-23) has no GPT-6 Sol or Luna row yet; append a dated record when it publishes one"}},
+      "gpt-6.1-sol": {"2026-09-29": {"input": 50, "cached_input": 2.5, "output": 250, "source": "derived: 25 credits per API dollar, the ratio of every published Codex row (GPT-6 Astra 250 = 25 x $10); API price from developers.openai.com/api/docs/models/gpt-6.1-sol ($2 input, $0.10 cached, $10 output), read 2026-09-30", "assumption": "the Codex credit table (developers.openai.com/codex/pricing, read 2026-09-30) has no GPT-6.1 Sol row yet; append a dated record when it publishes one"}},
+      "gpt-6.2-astra": {"2026-11-17": {"input": 200, "cached_input": 10, "output": 1000, "source": "developers.openai.com/codex/pricing credit table, read 2026-11-17; API $8/$0.40/$40 on developers.openai.com/api/docs/models/gpt-6.2-astra", "assumption": null}},
+      "gpt-6.3-astra": {"2026-12-11": {"input": 200, "cached_input": 10, "output": 1000, "source": "developers.openai.com/codex/pricing credit table, read 2026-12-11; API $8/$0.40/$40 on developers.openai.com/api/docs/models/gpt-6.3-astra", "assumption": null}},
+      "gpt-6.2-sol": {"2026-11-17": {"input": 50, "cached_input": 2.5, "output": 250, "source": "developers.openai.com/codex/pricing credit table, read 2026-11-17; API $2/$0.10/$10 on developers.openai.com/api/docs/models/gpt-6.2-sol", "assumption": null}},
+      "gpt-6-luna": {"2026-09-22": {"input": 2.5, "cached_input": 0.25, "output": 12.5, "source": "derived: 25 credits per API dollar, the ratio of every published Codex row (GPT-6 Astra 250 = 25 x $10); API price from developers.openai.com/api/docs/models/gpt-6-luna, read 2026-09-23", "assumption": "the Codex credit table (developers.openai.com/codex/pricing, read 2026-09-23) has no GPT-6 Sol or Luna row yet; append a dated record when it publishes one"}},
+      "gpt-5.6-sol": {"2026-09-11": {"input": 100, "cached_input": 10, "output": 500, "source": "learn.chatgpt.com/docs/pricing, read 2026-09-22", "assumption": "Promotional price, available at least through 2026-11-21 per the card read 2026-09-22; append a new record when it changes"}},
+      "gpt-5.6-luna": {"2026-09-11": {"input": 5, "cached_input": 0.5, "output": 30, "source": "learn.chatgpt.com/docs/pricing, read 2026-09-22", "assumption": null}},
+      "gpt-5.6-terra": {"2026-09-11": {"input": 50, "cached_input": 5, "output": 300, "source": "learn.chatgpt.com/docs/pricing, read 2026-09-22", "assumption": null}}
+    },
+    "claude": {
+      "claude-fable-5-1": {"2026-09-22": {"input": 10, "cache_write_5m": 12.5, "cache_write_1h": 20, "cache_read": 0.25, "output": 50, "source": "platform.claude.com/docs/en/about-claude/pricing, read 2026-09-22; no long-context tier for this model", "assumption": null}},
+      "claude-fable-5-2": {"2026-11-09": {"input": 8, "cache_write_5m": 10, "cache_write_1h": 16, "cache_read": 0.2, "output": 40, "source": "platform.claude.com/docs/en/models/fable-5-2/overview, read 2026-11-17; released 2026-11-09; no long-context tier for this model", "assumption": null}},
+      "claude-opus-5-6": {"2026-12-21": {"input": 4, "cache_write_5m": 5, "cache_write_1h": 8, "cache_read": 0.2, "output": 20, "source": "platform.claude.com/docs/en/about-claude/pricing, read 2026-12-21; released 2026-12-21; no long-context tier for this model", "assumption": null}},
+      "claude-sonnet-5-6": {"2026-12-21": {"input": 2, "cache_write_5m": 2.5, "cache_write_1h": 4, "cache_read": 0.1, "output": 10, "source": "platform.claude.com/docs/en/about-claude/pricing, read 2026-12-21; released 2026-12-21; no long-context tier for this model", "assumption": null}},
+      "claude-opus-5-5": {"2026-09-22": {"input": 4, "cache_write_5m": 5, "cache_write_1h": 8, "cache_read": 0.2, "output": 20, "source": "platform.claude.com/docs/en/about-claude/pricing, read 2026-09-22; no long-context tier for this model", "assumption": null}},
+      "claude-opus-5": {"2026-09-22": {"input": 5, "cache_write_5m": 6.25, "cache_write_1h": 10, "cache_read": 0.5, "output": 25, "source": "platform.claude.com/docs/en/about-claude/pricing, read 2026-09-22; no long-context tier for this model", "assumption": null}},
+      "claude-sonnet-5": {"2026-09-22": {"input": 2, "cache_write_5m": 2.5, "cache_write_1h": 4, "cache_read": 0.2, "output": 10, "source": "platform.claude.com/docs/en/about-claude/pricing, read 2026-09-22; no long-context tier for this model", "assumption": null}},
+      "claude-haiku-4-5": {"2026-09-22": {"input": 1, "cache_write_5m": 1.25, "cache_write_1h": 2, "cache_read": 0.1, "output": 5, "source": "platform.claude.com/docs/en/about-claude/pricing, read 2026-09-22; no long-context tier for this model", "assumption": null}},
+      "claude-sonnet-5-5": {"2026-09-28": {"input": 2, "cache_write_5m": 2.5, "cache_write_1h": 4, "cache_read": 0.2, "output": 10, "source": "anthropic.com/claude-sonnet-5-5, read 2026-09-28: the same prices as Claude Sonnet 5; no long-context tier for this model", "assumption": null}, "2026-10-07": {"input": 2, "cache_write_5m": 2.5, "cache_write_1h": 4, "cache_read": 0.1, "output": 10, "source": "anthropic.com/claude-haiku-5-5 (cache reads on Claude Sonnet 5.5 cost $0.10 from 2026-10-07), claude.com/pricing (Read $0.10 / MTok) and the caching section of platform.claude.com/docs/en/about-claude/pricing (0.05x of input), read 2026-10-07; no long-context tier for this model", "assumption": null}},
+      "claude-haiku-5-5": {"2026-10-07": {"input": 0.1, "cache_write_5m": 0.125, "cache_write_1h": 0.2, "cache_read": 0.01, "output": 0.5, "source": "platform.claude.com/docs/en/about-claude/pricing, read 2026-10-07: the row for prompts up to 100,000 tokens", "assumption": "ASSUMPTION: every prompt is priced at the up-to-100,000-token rate; a prompt over 100,000 tokens pays five times these prices"}},
+      "claude-fable": {"2026-09-22": {"input": 10, "cache_write_5m": 12.5, "cache_write_1h": 20, "cache_read": 1, "output": 50, "source": "superseded Anthropic list price for this model family, kept to price old usage; read 2026-09-22", "assumption": "ASSUMPTION: family rate for a model no longer on the card"}},
+      "claude-mythos": {"2026-09-22": {"input": 10, "cache_write_5m": 12.5, "cache_write_1h": 20, "cache_read": 1, "output": 50, "source": "superseded Anthropic list price for this model family, kept to price old usage; read 2026-09-22", "assumption": "ASSUMPTION: family rate for a model no longer on the card"}},
+      "claude-opus": {"2026-09-22": {"input": 5, "cache_write_5m": 6.25, "cache_write_1h": 10, "cache_read": 0.5, "output": 25, "source": "superseded Anthropic list price for this model family, kept to price old usage; read 2026-09-22", "assumption": "ASSUMPTION: family rate for a model no longer on the card"}},
+      "claude-sonnet": {"2026-09-22": {"input": 3, "cache_write_5m": 3.75, "cache_write_1h": 6, "cache_read": 0.3, "output": 15, "source": "superseded Anthropic list price for this model family, kept to price old usage; read 2026-09-22", "assumption": "ASSUMPTION: family rate for a model no longer on the card"}},
+      "claude-haiku": {"2026-09-22": {"input": 1, "cache_write_5m": 1.25, "cache_write_1h": 2, "cache_read": 0.1, "output": 5, "source": "superseded Anthropic list price for this model family, kept to price old usage; read 2026-09-22", "assumption": "ASSUMPTION: family rate for a model no longer on the card"}}
+    }
+  }
+}

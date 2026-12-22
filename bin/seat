@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Routing table policy core and validation CLI.
+
+Standard library only. Loadable as a module the way tests/test_check_paths.py
+loads bin/check-paths (importlib.machinery.SourceFileLoader).
+"""
+import argparse
+import copy
+import datetime
+import json
+import os
+import re
+import sys
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+class SeatError(Exception):
+    """Every resolver failure. .code is what callers and tests compare; the
+    message text is never compared by a test.
+    """
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# ---------------------------------------------------------------------------
+# Schema validator: a small standard-library subset of JSON
+# Schema draft 2020-12. Supports exactly the keywords listed below;
+# anything else raises SeatError("INVALID_TABLE").
+# ---------------------------------------------------------------------------
+
+SUPPORTED_KEYWORDS = {
+    "$schema", "$id", "$defs", "$ref", "title", "description", "type", "properties",
+    "required", "additionalProperties", "patternProperties", "propertyNames", "enum",
+    "const", "items", "minItems", "minimum", "pattern", "oneOf",
+}
+
+
+def _schema_keyword_iter(node, in_property_map=False):
+    """Yield every schema keyword used in node, recursively. A key directly
+    under 'properties', 'patternProperties' or '$defs' is a property or def
+    NAME, not a keyword, so it is skipped and its value is walked as a schema.
+    """
+    if isinstance(node, dict):
+        if in_property_map:
+            for value in node.values():
+                for kw in _schema_keyword_iter(value):
+                    yield kw
+            return
+        for key, value in node.items():
+            yield key
+            if key in ("properties", "patternProperties", "$defs"):
+                for kw in _schema_keyword_iter(value, in_property_map=True):
+                    yield kw
+            elif key == "additionalProperties":
+                if isinstance(value, dict):
+                    for kw in _schema_keyword_iter(value):
+                        yield kw
+            elif key in ("propertyNames", "items"):
+                for kw in _schema_keyword_iter(value):
+                    yield kw
+            elif key == "oneOf":
+                for sub in value:
+                    for kw in _schema_keyword_iter(sub):
+                        yield kw
+    elif isinstance(node, list):
+        for item in node:
+            for kw in _schema_keyword_iter(item):
+                yield kw
+
+
+def _unsupported_keywords(schema):
+    used = set(_schema_keyword_iter(schema))
+    return used - SUPPORTED_KEYWORDS
+
+
+def _end_anchor(pattern):
+    """Rewrite every unescaped `$` that is outside a character class to `\\Z`.
+    Python's `$` also matches just before a trailing newline, so "opus\\n" would
+    otherwise pass "^[a-z]+$" -- and an anchor is not always the last character
+    ("^(a|b)$|^c$", "^([a-z]+$)"), so a trailing-`$` rewrite is not enough.
+    """
+    out = []
+    index = 0
+    in_class = False
+    while index < len(pattern):
+        ch = pattern[index]
+        if ch == "\\" and index + 1 < len(pattern):
+            out.append(pattern[index:index + 2])
+            index += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+        elif ch == "[":
+            # Inside a class `$` is literal. A leading `^` and then a leading `]`
+            # are part of the class opener, not its close.
+            in_class = True
+            out.append(ch)
+            index += 1
+            if index < len(pattern) and pattern[index] == "^":
+                out.append("^")
+                index += 1
+            if index < len(pattern) and pattern[index] == "]":
+                out.append("]")
+                index += 1
+            continue
+        elif ch == "$":
+            out.append("\\Z")
+            index += 1
+            continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def _pattern_matches(pattern, text):
+    """re.search of pattern against text, with `$` corrected to end-of-string."""
+    return re.search(_end_anchor(pattern), text) is not None
+
+
+def _json_equal(a, b):
+    # bool is a subclass of int in Python; enum/const must not let 1 match True.
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    return a == b
+
+
+def _type_matches(instance, type_name):
+    if type_name == "object":
+        return isinstance(instance, dict)
+    if type_name == "array":
+        return isinstance(instance, list)
+    if type_name == "string":
+        return isinstance(instance, str)
+    if type_name == "boolean":
+        return isinstance(instance, bool)
+    if type_name == "null":
+        return instance is None
+    if type_name == "integer":
+        if isinstance(instance, bool):
+            return False
+        if isinstance(instance, int):
+            return True
+        if isinstance(instance, float):
+            return instance == int(instance)
+        return False
+    if type_name == "number":
+        if isinstance(instance, bool):
+            return False
+        return isinstance(instance, (int, float))
+    return False
+
+
+def _resolve_ref(ref, root):
+    prefix = "#/$defs/"
+    if not ref.startswith(prefix):
+        raise SeatError("INVALID_TABLE", "unsupported $ref target %r" % ref)
+    name = ref[len(prefix):]
+    defs = root.get("$defs", {})
+    if name not in defs:
+        raise SeatError("INVALID_TABLE", "unknown $ref target %r" % ref)
+    return defs[name]
+
+
+def _validate_node(instance, schema, root, path, problems):
+    if "$ref" in schema:
+        target = _resolve_ref(schema["$ref"], root)
+        _validate_node(instance, target, root, path, problems)
+        return
+
+    if "oneOf" in schema:
+        successes = 0
+        for sub in schema["oneOf"]:
+            sub_problems = []
+            _validate_node(instance, sub, root, path, sub_problems)
+            if not sub_problems:
+                successes += 1
+        if successes != 1:
+            problems.append("%s: oneOf matched %d sub-schema(s), expected exactly 1" %
+                             (path, successes))
+        return
+
+    if "const" in schema:
+        if not _json_equal(instance, schema["const"]):
+            problems.append("%s: expected const %r, got %r" % (path, schema["const"], instance))
+
+    if "enum" in schema:
+        if not any(_json_equal(instance, item) for item in schema["enum"]):
+            problems.append("%s: %r is not one of %r" % (path, instance, schema["enum"]))
+
+    if "type" in schema:
+        raw_type = schema["type"]
+        types = raw_type if isinstance(raw_type, list) else [raw_type]
+        if not any(_type_matches(instance, t) for t in types):
+            problems.append("%s: type mismatch, expected %r, got %r" % (path, types, instance))
+
+    if "pattern" in schema and isinstance(instance, str):
+        if not _pattern_matches(schema["pattern"], instance):
+            problems.append("%s: %r does not match pattern %r" % (path, instance, schema["pattern"]))
+
+    if "minimum" in schema and isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if instance < schema["minimum"]:
+            problems.append("%s: %r is below minimum %r" % (path, instance, schema["minimum"]))
+
+    if "minItems" in schema and isinstance(instance, list):
+        if len(instance) < schema["minItems"]:
+            problems.append("%s: has %d item(s), fewer than minItems %r" %
+                             (path, len(instance), schema["minItems"]))
+
+    has_object_keywords = ("properties" in schema or "required" in schema or
+                            "additionalProperties" in schema or
+                            "patternProperties" in schema or "propertyNames" in schema)
+    if has_object_keywords and isinstance(instance, dict):
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        for key in required:
+            if key not in instance:
+                problems.append("%s: missing required key %r" % (path, key))
+        pattern_properties = schema.get("patternProperties", {})
+        additional = schema.get("additionalProperties", None)
+        property_names_schema = schema.get("propertyNames")
+        for key, value in instance.items():
+            child_path = "%s.%s" % (path, key)
+            if property_names_schema is not None:
+                _validate_node(key, property_names_schema, root, child_path + "(name)", problems)
+            matched = False
+            if key in properties:
+                matched = True
+                _validate_node(value, properties[key], root, child_path, problems)
+            for pattern, pattern_schema in pattern_properties.items():
+                if _pattern_matches(pattern, key):
+                    matched = True
+                    _validate_node(value, pattern_schema, root, child_path, problems)
+            if not matched:
+                if additional is False:
+                    problems.append("%s: unexpected key %r" % (path, key))
+                elif isinstance(additional, dict):
+                    _validate_node(value, additional, root, child_path, problems)
+
+    if "items" in schema and isinstance(instance, list):
+        item_schema = schema["items"]
+        for index, item in enumerate(instance):
+            _validate_node(item, item_schema, root, "%s[%d]" % (path, index), problems)
+
+
+def validate_schema(instance, schema):
+    """Return the list of problems found, empty when valid. Raises
+    SeatError("INVALID_TABLE") on a schema keyword outside the supported subset.
+    """
+    unsupported = _unsupported_keywords(schema)
+    if unsupported:
+        raise SeatError("INVALID_TABLE",
+                         "unsupported schema keyword(s): %s" % ", ".join(sorted(unsupported)))
+    problems = []
+    _validate_node(instance, schema, schema, "$", problems)
+    return problems
+
+
+def _default_schema_path():
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "seats.schema.json")
+
+
+def _load_schema():
+    # Routed through _read_json like every other read, so a missing or unparseable
+    # seats.schema.json is INVALID_TABLE (exit 2) and never a bare traceback.
+    return _read_json(_default_schema_path(), "INVALID_TABLE", "schema")
+
+
+# ---------------------------------------------------------------------------
+# Lint: rules the schema subset cannot express. Each problem
+# string starts with its rule id, e.g. "L5: ...".
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso8601(text):
+    """Parse text as an ISO 8601 datetime. Raises ValueError/TypeError on a
+    string that does not parse. A trailing Z is treated as +00:00.
+    """
+    to_parse = text
+    if isinstance(text, str) and text.endswith("Z"):
+        to_parse = text[:-1] + "+00:00"
+    return datetime.datetime.fromisoformat(to_parse)
+
+
+def _lint_l2(raw, problems):
+    engine_modes = raw["engine_modes"]
+    if raw["engine_mode"] not in engine_modes:
+        problems.append("L2: engine_mode %r is not a key of engine_modes" % raw["engine_mode"])
+
+    until = raw.get("engine_mode_until")
+    after = raw.get("engine_mode_after")
+    if until is not None:
+        if after is None:
+            problems.append("L2: engine_mode_until is present but engine_mode_after is missing")
+        elif after not in engine_modes:
+            problems.append("L2: engine_mode_after %r is not a key of engine_modes" % after)
+        try:
+            until_dt = _parse_iso8601(until)
+        except (ValueError, TypeError):
+            problems.append("L2: engine_mode_until %r does not parse as ISO 8601" % (until,))
+        else:
+            if until_dt.tzinfo is None:
+                problems.append("L2: engine_mode_until %r carries no timezone" % (until,))
+    elif after is not None:
+        if after not in engine_modes:
+            problems.append("L2: engine_mode_after %r is not a key of engine_modes" % after)
+
+
+def _tier_of_map(raw):
+    """Map each model alias in raw["tiers"] to the engine ("claude" or
+    "codex") that lists it. Shared by every lint/resolve step that needs to
+    tell which engine a model alias belongs to.
+    """
+    tier_of = {}
+    for tier_name in ("claude", "codex"):
+        for alias in raw["tiers"].get(tier_name, []):
+            tier_of[alias] = tier_name
+    return tier_of
+
+
+def lint(raw):
+    """Return policy violations for a schema-valid routing table."""
+    problems = []
+    _lint_l2(raw, problems)
+    models, tiers, rules = raw["models"], raw["tiers"], raw["rules"]
+    for alias in models:
+        if sum(tier.count(alias) for tier in tiers.values()) != 1:
+            problems.append("MODEL: %r must appear in exactly one tier" % alias)
+    named = rules["subagent_forbid"] + rules["agent_tool_aliases"] + list(rules["workflow_effort_cap"])
+    for alias in named + [alias for tier in tiers.values() for alias in tier]:
+        if alias not in models:
+            problems.append("MODEL: unknown alias %r" % alias)
+    for alias in tiers["claude"]:
+        if alias not in rules["agent_tool_aliases"]:
+            problems.append("ALIAS: missing Agent alias %r" % alias)
+    order = raw["effort_order"]
+    for alias, cap in rules["workflow_effort_cap"].items():
+        if cap not in order:
+            problems.append("CAP: unknown effort %r for %s" % (cap, alias))
+    for name, kind in raw["task_kinds"].items():
+        for profiles in (kind, kind["step_up"]):
+            for engine in ("codex", "claude"):
+                pick = profiles[engine]
+                if pick is None:
+                    continue
+                alias, effort = pick["model"], pick["effort"]
+                if alias not in models or alias not in tiers[engine]:
+                    problems.append("KIND: %s has unknown or wrong-family model %r" % (name, alias))
+                elif alias in ("fable", "astra") or alias in rules["subagent_forbid"]:
+                    problems.append("KIND: %s defaults and step-ups stay off %s" % (name, alias))
+                elif not raw["rates"][engine].get(models[alias]):
+                    problems.append("KIND: %s has no rate row for %s" % (name, alias))
+                if effort not in order or effort in rules["never_default_effort"] or effort == "session":
+                    problems.append("KIND: %s has invalid default or step-up effort %r" % (name, effort))
+                cap = rules["workflow_effort_cap"].get(alias)
+                if engine == "claude" and cap in order and effort in order:
+                    if order.index(effort) > order.index(cap):
+                        problems.append("KIND: %s exceeds the Workflow effort cap" % name)
+    return problems
+
+
+def check_table(raw):
+    schema = _load_schema()
+    problems = validate_schema(raw, schema)
+    if not problems:
+        # lint assumes the schema-checked shape (required keys present, right
+        # types); running it over a schema-invalid table could crash instead
+        # of reporting a problem, so it only runs once the schema is clean.
+        problems = lint(raw)
+    if problems:
+        raise SeatError("INVALID_TABLE", "; ".join(problems))
+
+
+def _default_seats_path():
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "seats.json")
+
+
+def _read_json(path, code, what):
+    """Read and parse one JSON file, turning a missing/unreadable file or a parse
+    error into a SeatError with the caller's code, so the CLI prints
+    'seat: <CODE>: ...' and exits 2 instead of printing a traceback.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except OSError as exc:
+        raise SeatError(code, "cannot read %s %r: %s" % (what, path, exc))
+    except ValueError as exc:
+        raise SeatError(code, "%s %r is not valid JSON: %s" % (what, path, exc))
+
+
+def load_table(path=None):
+    """Load and validate the raw routing table."""
+    if path is None:
+        path = _default_seats_path()
+    raw = _read_json(path, "INVALID_TABLE", "routing table")
+    check_table(raw)
+
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# The resolved table.
+# ---------------------------------------------------------------------------
+
+
+def resolve_table(raw, now, engine_mode=None):
+    try:
+        now_dt = _parse_iso8601(now)
+    except (ValueError, TypeError):
+        raise SeatError("INVALID_TABLE", "now %r does not parse as ISO 8601" % (now,))
+    if now_dt.tzinfo is None:
+        raise SeatError("INVALID_TABLE", "now %r carries no timezone" % (now,))
+
+    engine_modes = raw["engine_modes"]
+    if engine_mode is not None:
+        if engine_mode not in engine_modes:
+            raise SeatError("INVALID_TABLE", "unknown engine_mode %r" % engine_mode)
+        resolved_mode = engine_mode
+        source = "explicit"
+    else:
+        resolved_mode = raw["engine_mode"]
+        source = "table"
+        until = raw.get("engine_mode_until")
+        after = raw.get("engine_mode_after")
+        if until is not None:
+            try:
+                until_dt = _parse_iso8601(until)
+            except (ValueError, TypeError):
+                raise SeatError("INVALID_TABLE", "engine_mode_until %r does not parse" % (until,))
+            if now_dt >= until_dt:
+                resolved_mode = after
+                source = "expired"
+
+    engines_available = list(engine_modes[resolved_mode])
+
+    tier_of = _tier_of_map(raw)
+    models = {}
+    for alias, model_id in raw["models"].items():
+        models[alias] = {"id": model_id, "engine": tier_of.get(alias)}
+
+    return {
+        "table_version": raw["table_version"],
+        "plugin": raw["plugin"],
+        "engine_mode": resolved_mode,
+        "engine_mode_source": source,
+        "now": now,
+        "engines_available": engines_available,
+        "models": models,
+        "effort_order": list(raw["effort_order"]),
+        "subagent_forbid": list(raw["rules"]["subagent_forbid"]),
+        "workflow_effort_cap": dict(raw["rules"]["workflow_effort_cap"]),
+        "task_kinds": copy.deepcopy(raw["task_kinds"]),
+        "rates": copy.deepcopy(raw["rates"]),
+    }
+
+
+def _lacks_alnum(text):
+    # A reason must record words that someone can read later.
+    return not any(ch.isalnum() for ch in text)
+
+
+def _now_utc_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="seat", description="Validate the routing table.")
+    parser.add_argument("command", choices=["validate"])
+    parser.add_argument("--seats")
+    args = parser.parse_args(argv)
+    try:
+        load_table(args.seats)
+    except SeatError as exc:
+        sys.stderr.write("seat: %s: %s\n" % (exc.code, exc.message))
+        return 2
+    print("valid")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

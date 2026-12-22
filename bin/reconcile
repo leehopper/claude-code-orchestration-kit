@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""reconcile: fill unattributed ledger rows from Codex rollouts, close stale open
+rows, and retain rollouts for 7 days after a thread's newest attempt before
+deleting them when all its attempts are attributed.
+
+Reads the same append-only ledger bin/codex-fleet
+writes (fold_ledger / append_row, loaded from that sibling script rather than copied --
+one fold serves every reader). Deletes through the supported Codex CLI and never reads
+~/.codex/config.toml or any auth file.
+"""
+import argparse
+import datetime
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import subprocess
+
+RESUME_KEEP_DAYS = 7
+
+# A ledger thread_id is interpolated into a glob, so only a bare UUID is ever looked
+# up: "*" or "../x" would otherwise match, fill from and delete a rollout the ledger
+# does not name.
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                   r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+
+FIVE_USAGE_FIELDS = (
+    "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+    "output_tokens", "reasoning_output_tokens",
+)
+
+
+def _load_fleet_module():
+    """Load the sibling bin/codex-fleet for fold_ledger/append_row: one fold, not a
+    copy: the launcher's fold_ledger is the one reconcile uses.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex-fleet")
+    loader = importlib.machinery.SourceFileLoader("codex_fleet", path)
+    spec = importlib.util.spec_from_loader("codex_fleet", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def _now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(text):
+    return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=datetime.timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# Rollouts.
+# ---------------------------------------------------------------------------
+
+
+def find_rollout(sessions_dir, thread_id):
+    """The file named rollout-*-<thread_id>.jsonl anywhere under sessions_dir, or
+    None. The thread id is the file name's UUID suffix, and anything that is not a
+    bare UUID names no rollout at all.
+    """
+    if not isinstance(thread_id, str) or not _UUID.match(thread_id):
+        return None
+    pattern = os.path.join(sessions_dir, "**", "rollout-*-%s.jsonl" % thread_id)
+    matches = glob.glob(pattern, recursive=True)
+    if not matches:
+        return None
+    return matches[0]
+
+
+class UsageFieldsChanged(Exception):
+    """The last cumulative record in a rollout does not carry the required usage
+    fields as non-negative ints."""
+
+
+def _usage_from_record(payload):
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("thread_token_usage")
+    if isinstance(usage, dict):
+        return usage
+    return None
+
+
+def _usage_from_event_msg(payload):
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("type") != "token_count":
+        return None
+    info = payload.get("info")
+    if not isinstance(info, dict):
+        return None
+    usage = info.get("total_token_usage")
+    if isinstance(usage, dict):
+        return usage
+    return None
+
+
+def last_usage(rollout_path, fleet_module=None):
+    """The last cumulative usage record in the file, as the five kept fields
+    (total_tokens dropped), or None when the file holds no usage record.
+
+    Only the last cumulative record in file order is considered, and it is accepted
+    only when it passes the launcher's own usage check over the fields
+    seats.json requires: a renamed, partial or non-integer record is not usage.
+    Raises UsageFieldsChanged carrying the first problem in that case.
+    """
+    last = None
+    with open(rollout_path, "r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            usage = None
+            kind = record.get("type")
+            if kind == "token_usage_record":
+                usage = _usage_from_record(record.get("payload"))
+            elif kind == "event_msg":
+                usage = _usage_from_event_msg(record.get("payload"))
+            if usage is not None:
+                last = usage
+    if last is None:
+        return None
+    module = fleet_module or _load_fleet_module()
+    problems = module.check_usage(last, module.required_usage_fields())
+    if problems:
+        raise UsageFieldsChanged(problems[0])
+    return {name: last[name] for name in FIVE_USAGE_FIELDS
+            if name in last and not isinstance(last[name], bool)
+            and isinstance(last[name], int) and last[name] >= 0}
+
+
+def capture_subagents(row, rows, sessions_dir, fleet_module=None):
+    """Snapshot all descendants, keeping parent usage separate and child resume deltas.
+
+    Only recently modified rollout headers are scanned. The lower bound is the
+    thread's first attempt, so a resumed child with an old creation time is included.
+    """
+    fleet = fleet_module or _load_fleet_module()
+    thread = row.get("thread_id")
+    if not isinstance(thread, str) or not _UUID.fullmatch(thread):
+        return row
+    attempts = [r for r in rows.values() if r.get("thread_id") == thread]
+    try:
+        since = min(_parse_iso(r.get("started_at", r.get("ts"))).timestamp() for r in attempts)
+    except (TypeError, ValueError):
+        raise UsageFieldsChanged("missing attempt start for subagent scan")
+    headers = {}
+    for path in glob.iglob(os.path.join(sessions_dir, "**", "rollout-*.jsonl"), recursive=True):
+        stamp = os.stat(path)
+        if stamp.st_mtime < since:
+            continue
+        with open(path, encoding="utf-8") as handle:
+            try:
+                meta = json.loads(handle.readline())
+            except ValueError:
+                continue
+        if not isinstance(meta, dict) or meta.get("type") != "session_meta":
+            continue
+        payload = meta.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        source = payload.get("source")
+        subagent = source.get("subagent") if isinstance(source, dict) else None
+        spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+        parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+        parent = parent or payload.get("parent_thread_id")
+        child = payload.get("id")
+        if (isinstance(child, str) and _UUID.fullmatch(child) and
+                isinstance(parent, str) and _UUID.fullmatch(parent)):
+            headers[child] = (parent, path, payload)
+    previous, recorded = {}, {}
+    fields = fleet.required_usage_fields()
+    for attempt in attempts:
+        if attempt["attempt_id"] == row["attempt_id"]:
+            break
+        for child in attempt.get("subagents", []):
+            child_id = child["thread_id"]
+            previous[child_id] = child
+            usage = child.get("usage")
+            if usage is None:
+                continue
+            problems = fleet.check_usage(usage, fields)
+            if problems:
+                raise UsageFieldsChanged(problems[0])
+            paid = recorded.setdefault(child_id, dict.fromkeys(fields, 0))
+            for name in fields:
+                paid[name] += usage[name]
+    models = {thread: row["model"]}
+    children = []
+    while headers:
+        found = [child for child, entry in headers.items() if entry[0] in models and child not in models]
+        if not found:
+            break
+        for child in sorted(found):
+            parent, path, meta = headers.pop(child)
+            model = meta.get("model") or previous.get(child, {}).get("model") or models[parent]
+
+            with open(path, encoding="utf-8") as handle:
+                for raw in handle:
+                    try:
+                        event = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and event.get("type") == "turn_context":
+                        context = event.get("payload")
+                        if isinstance(context, dict) and context.get("model"):
+                            model = context["model"]
+            if not isinstance(model, str) or not model:
+                raise UsageFieldsChanged("invalid subagent model: " + child)
+            models[child] = model
+            total = last_usage(path, fleet)
+            usage = None if total is None else {
+                name: value - recorded.get(child, {}).get(name, 0) for name, value in total.items()}
+            if usage is not None and fleet.check_usage(usage, fields):
+                raise UsageFieldsChanged("decreasing subagent usage: " + child)
+            children.append({"thread_id": child, "parent_thread_id": parent, "model": model,
+                             "usage": usage, "thread_usage": total, "attributed": total is not None,
+                             "usage_source": "rollout"})
+    discovered = {child["thread_id"] for child in children}
+    children.extend(child for child in row.get("subagents", []) if child["thread_id"] not in discovered)
+    # Clear pending only once the thread's own rollout is in this sessions dir, so a wrong
+    # --sessions path cannot settle unknown child spend at zero.
+    if row.get("subagents_pending") and find_rollout(sessions_dir, thread):
+        row = dict(row, subagents_pending=False)
+    if not children and "subagents" not in row:
+        return row
+    return dict(row, subagents=sorted(children, key=lambda child: child["thread_id"]))
+
+
+# ---------------------------------------------------------------------------
+# The pass itself.
+# ---------------------------------------------------------------------------
+
+
+def reconcile(ledger_path, sessions_dir, stale_hours, dry_run, keep, now, codex_bin="codex"):
+    rows = fold_ledger_or_raise(ledger_path)
+
+    summary = {
+        "scanned": len(rows), "stale_closed": 0, "filled": 0,
+        "missing": 0, "unrecoverable": 0, "deleted": 0, "delete_failed": 0, "subagents": 0,
+    }
+
+    fleet_module = _load_fleet_module()
+    to_write = []  # superseding rows, appended in order
+    working = dict(rows)
+
+    # Step 1: close stale open rows.
+    for attempt_id, row in list(working.items()):
+        if row.get("outcome") is not None:
+            continue
+        ts = row.get("ts")
+        try:
+            age_hours = (now - _parse_iso(ts)).total_seconds() / 3600.0
+        except (TypeError, ValueError):
+            age_hours = None
+        if age_hours is None or age_hours < stale_hours:
+            continue
+        closed = dict(row, outcome="abandoned", stop_reason="launcher_died",
+                      ts=_now_iso())
+        summary["stale_closed"] += 1
+        to_write.append(closed)
+        working[attempt_id] = closed
+
+    # Step 2: fill unattributed terminal rows with a thread_id from their rollout.
+    threads = {}
+    for attempt_id, row in working.items():
+        threads.setdefault(row.get("thread_id"), []).append(attempt_id)
+    for attempt_id, row in working.items():
+        thread_id = row.get("thread_id")
+        outcome = row.get("outcome")
+        if row.get("attributed") or not thread_id or outcome is None:
+            continue
+        # A rollout's final total cannot recover an older attempt's missing boundary.
+        if attempt_id != threads[thread_id][-1]:
+            summary["unrecoverable"] += 1
+            continue
+        rollout_path = find_rollout(sessions_dir, thread_id)
+        if rollout_path is None:
+            summary["missing"] += 1
+            continue
+        try:
+            total = last_usage(rollout_path, fleet_module)
+            if total is not None:
+                usage = fleet_module.attempt_usage(total, working, thread_id, attempt_id)
+                problems = fleet_module.check_usage(usage, fleet_module.required_usage_fields())
+                if problems:
+                    raise UsageFieldsChanged(problems[0])
+        except UsageFieldsChanged as exc:
+            print("reconcile: usage fields changed in rollout %s: %s"
+                  % (thread_id, exc), file=sys.stderr)
+            summary["unrecoverable"] += 1
+            continue
+        if total is None:
+            summary["unrecoverable"] += 1
+            continue
+        filled = dict(row, usage=usage, thread_usage=total, usage_source="rollout",
+                      attributed=True, ts=_now_iso())
+        summary["filled"] += 1
+        to_write.append(filled)
+        working[attempt_id] = filled
+
+    # Refresh children even when the parent's stream was already attributed.
+    protected = set()
+    budget = fleet_module._load_budget()
+    table = budget.load_budget_table()
+    for thread_id, attempts in threads.items():
+        latest = working[attempts[-1]]
+        if latest.get("outcome") is None:
+            protected.add(thread_id)
+            continue
+        try:
+            updated = capture_subagents(latest, working, sessions_dir, fleet_module)
+            if all(child.get("attributed") for child in updated.get("subagents", [])):
+                # Assign unbounded older child spend to the newest attempt and settle old gaps at zero.
+                for attempt_id in attempts[:-1]:
+                    earlier = working[attempt_id]
+                    if (earlier.get("outcome") is None or
+                            not (earlier.get("subagents_pending") or
+                                 any(child.get("usage") is None for child in earlier.get("subagents", [])))):
+                        continue
+                    captured = {child["thread_id"] for child in updated.get("subagents", [])}
+                    if any(child.get("usage") is None and child["thread_id"] not in captured
+                           for child in earlier.get("subagents", [])):
+                        continue
+                    children = [dict(child, usage=dict.fromkeys(fleet_module.required_usage_fields(), 0),
+                                     attributed=True) if child.get("usage") is None else child
+                                for child in earlier.get("subagents", [])]
+                    settled = dict(earlier, subagents_pending=False)
+                    if "subagents" in earlier:
+                        settled["subagents"] = children
+                    if settled != earlier and (earlier.get("subagents_pending") or children):
+                        to_write.append(dict(settled, ts=_now_iso()))
+                        working[attempt_id] = settled
+            for attempt_id in attempts:
+                attempt = updated if attempt_id == attempts[-1] else working[attempt_id]
+                if attempt.get("subagents_pending"):
+                    protected.add(thread_id)
+                for child in attempt.get("subagents", []):
+                    component = dict(attempt, **child, subagents=[])
+                    component["started_at"] = attempt["started_at"]
+                    priced = budget.price_attempt(component, table, fleet_module=fleet_module)
+                    if priced["status"] != "priced":
+                        protected.add(thread_id)
+            if updated != latest:
+                to_write.append(dict(updated, ts=_now_iso()))
+                working[attempts[-1]] = updated
+                summary["subagents"] += len(updated.get("subagents", []))
+        except (OSError, UsageFieldsChanged) as exc:
+            print("reconcile: subagent usage for %s: %s" % (thread_id, exc), file=sys.stderr)
+            protected.add(thread_id)
+            pending = dict(latest, subagents_pending=True, ts=_now_iso())
+            if not latest.get("subagents_pending"):
+                to_write.append(pending)
+            working[attempts[-1]] = pending
+            summary["unrecoverable"] += 1
+
+    # Step 3: delete fully attributed threads' rollouts, unless --keep.
+    deletions = []
+    if not keep:
+        for thread_id, attempts in threads.items():
+            if (not thread_id or thread_id in protected or
+                    not all(working[key].get("attributed") for key in attempts)):
+                continue
+            # A rollout from the last week stays so `codex-fleet --resume` can continue that thread.
+            try:
+                started = max(working[key].get("started_at", working[key].get("ts")) or ""
+                              for key in attempts)
+                if (now - _parse_iso(started)).total_seconds() < RESUME_KEEP_DAYS * 86400:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            rollout_path = find_rollout(sessions_dir, thread_id)
+            if rollout_path is None:
+                continue
+            deletions.append(thread_id)
+
+    if dry_run:
+        summary["deleted"] = len(deletions)
+        return summary
+
+    for superseding_row in to_write:
+        fleet_module.append_row(ledger_path, superseding_row)
+
+    for thread_id in deletions:
+        try:
+            # stdin closed: codex waits for input on an open stdin.
+            result = subprocess.run([codex_bin, "delete", thread_id, "--force"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=60)
+            if result.returncode:
+                raise OSError("exit %d: %s" % (result.returncode, result.stderr.strip()))
+            summary["deleted"] += 1
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            summary["delete_failed"] += 1
+            print("reconcile: codex delete %s failed: %s" % (thread_id, exc), file=sys.stderr)
+
+    return summary
+
+
+def fold_ledger_or_raise(ledger_path):
+    """fold_ledger, but a directory (or anything unreadable) at ledger_path is a
+    usage error, not an empty ledger -- an absent file is the only case that folds
+    to {} silently.
+    """
+    if os.path.isdir(ledger_path):
+        raise OSError("%s is a directory" % ledger_path)
+    if os.path.exists(ledger_path) and not os.access(ledger_path, os.R_OK):
+        raise OSError("%s is not readable" % ledger_path)
+    fleet_module = _load_fleet_module()
+    return fleet_module.fold_ledger(ledger_path, with_started_at=True)
+
+
+# ---------------------------------------------------------------------------
+# CLI.
+# ---------------------------------------------------------------------------
+
+
+def _default_ledger_path():
+    """The launcher's own ledger_path(): one definition of where the ledger lives."""
+    return _load_fleet_module().ledger_path()
+
+
+def _default_sessions_dir():
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        return os.path.join(codex_home, "sessions")
+    return os.path.expanduser("~/.codex/sessions")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="reconcile")
+    parser.add_argument("--ledger", default=None)
+    parser.add_argument("--sessions", default=None)
+    parser.add_argument("--stale-hours", type=float, default=24.0)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--codex-bin", default="codex")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    ledger = args.ledger or _default_ledger_path()
+    sessions = args.sessions or _default_sessions_dir()
+
+    try:
+        summary = reconcile(ledger, sessions, args.stale_hours, args.dry_run,
+                            args.keep, datetime.datetime.now(datetime.timezone.utc), args.codex_bin)
+    except OSError as exc:
+        print("reconcile: %s" % exc, file=sys.stderr)
+        return 2
+
+    print(json.dumps(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

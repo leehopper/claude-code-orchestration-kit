@@ -1,0 +1,1412 @@
+#!/usr/bin/env python3
+"""Price Codex attempts and check a planned fan-out against its weekly window."""
+import argparse
+import base64
+import binascii
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import re
+import selectors
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from functools import lru_cache
+from pathlib import Path
+
+EXIT_OK, EXIT_USAGE, EXIT_LIMIT = 0, 2, 3
+METER_CACHE_MAX_AGE = 7200
+METER_CACHE_SKEW = 300
+METER_CACHE_REASONS = ("timeout", "protocol")
+BASIS = "codex-card-v1"
+UTC = dt.timezone.utc
+class BudgetError(Exception):
+    def __init__(self, exit_code, code, message):
+        super().__init__(message)
+        self.exit_code, self.code, self.message = exit_code, code, message
+def _load(path, name):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+@lru_cache(maxsize=1)
+def _load_seat_module(): return _load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "seat"), "agent_budget_seat")
+def _load_kind_module(): return _load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kind"), "budget_kind")
+@lru_cache(maxsize=1)
+def _load_fleet_module(): return _load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex-fleet"), "agent_budget_fleet")
+def _parse_dt(value, code="INVALID_TIME"):
+    try:
+        result = dt.datetime.fromisoformat(value.replace("Z", "+00:00") if isinstance(value, str) else value.isoformat())
+        if result.tzinfo is None or result.utcoffset() is None: raise ValueError()
+        return result.astimezone(UTC)
+    except (ValueError, TypeError, AttributeError):
+        raise BudgetError(2, code, "timestamp must be an ISO value with a timezone")
+def _now(value=None):
+    if value is None: value = dt.datetime.now(UTC)
+    result = _parse_dt(value, "INVALID_NOW")
+    return result.replace(microsecond=0)
+def _iso(value): return _parse_dt(value).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+def load_budget_table(path=None):
+    seat = _load_seat_module()
+    try:
+        table = seat.load_table(path=path)
+    except seat.SeatError as exc:
+        raise BudgetError(2, "INVALID_TABLE", exc.code)
+    try:
+        rates = table["rates"]
+        if not rates["codex"] or not rates["claude"]: raise ValueError("empty rate map")
+        for engine in ("codex", "claude"):
+            for model, history in rates[engine].items():
+                if not history: raise ValueError("empty rate history")
+                for date, rate in history.items():
+                    dt.date.fromisoformat(date)
+                    for key, value in rate.items():
+                        if key not in ("source", "assumption") and (not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value)): raise ValueError("non-finite rate")
+        if not table["handoff"]["compaction"]["points"]: raise ValueError("empty compaction points")
+        missing = [k for k in ("input_tokens", "cached_input_tokens", "output_tokens") if k not in table["ledger"]["codex_fields"]]
+        if missing: raise ValueError("ledger.codex_fields lacks the priced fields " + ", ".join(missing))
+        sizing = table["sizing"]
+        dt.date.fromisoformat(sizing["codex_window"]["effective_from"])
+        conversion = sizing["codex_window"]["credits_per_point"]
+        if not math.isfinite(conversion): raise ValueError("non-finite conversion")
+        if not math.isfinite(sizing["max_excluded_share"]) or sizing["max_excluded_share"] > 1: raise ValueError("invalid max_excluded_share")
+        for model in table["models"].values():
+            if model.startswith("gpt-") and model not in rates["codex"]: raise ValueError("missing Codex rate for " + model)
+            if model.startswith("claude-") and not any(model.startswith(key) for key in rates["claude"]): raise ValueError("missing Claude rate for " + model)
+        for point in table["handoff"]["compaction"]["points"].values():
+            if isinstance(point, bool) or not isinstance(point, (int, float)) or not math.isfinite(point): raise ValueError("invalid compaction point")
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise BudgetError(2, "INVALID_TABLE", str(exc))
+    return table
+def rate_at(table, engine, model, at):
+    if engine not in ("codex", "claude"): raise BudgetError(2, "INVALID_ENGINE", "engine must be codex or claude")
+    instant = _parse_dt(at)
+    rates = table["rates"][engine]
+    key = model if engine == "codex" else max(
+        (k for k in rates if isinstance(model, str) and model.startswith(k)), key=len, default=None)
+    if key is None or key not in rates: return None
+    history = rates[key]
+    dates = sorted(history)
+    day = instant.date().isoformat()
+    eligible = [date for date in dates if date <= day]
+    effective = eligible[-1] if eligible else (dates[0] if engine == "claude" and dates else None)
+    if effective is None: return None
+    return {"engine": engine, "key": key, "effective_from": effective, "rate": history[effective]}
+def usage_rows(row):
+    """Project an attempt and its flat descendant snapshots into per-model usage rows."""
+    yield dict(row, subagents=[], _subagent_usage=False)
+    for child in row.get("subagents", []):
+        if not isinstance(child, dict):
+            child = {"usage": None, "attributed": True}
+        part = dict(row)
+        part.update(child)
+        part.update(usage=child.get("usage"), attributed=child.get("attributed") is True,
+                    started_at=row.get("started_at"), outcome=None, stop_reason=None,
+                    subagents=[], _subagent_usage=True)
+        yield part
+
+
+def price_attempt(row, table, *, fleet_module=None):
+    if not isinstance(row, dict) or not row.get("subagents"):
+        result = _price_usage(row, table, fleet_module=fleet_module)
+    else:
+        parts = [_price_usage(part, table, fleet_module=fleet_module) for part in usage_rows(row)]
+        result = dict(parts[0], components=parts)
+        failed = next((part for status in ("invalid", "unattributed", "unpriced")
+                       for part in parts if part["status"] == status), None)
+        if failed:
+            result.update(status=failed["status"], problems=failed["problems"],
+                          credits=sum(part["credits"] or 0 for part in parts))
+            known = [part["terms"] for part in parts if part["terms"] is not None]
+            result["terms"] = {name: sum(term[name] for term in known)
+                               for name in ("input", "cached_input", "output")} if known else None
+        else:
+            result["credits"] = sum(part["credits"] for part in parts)
+            result["terms"] = {key: sum(part["terms"][key] for part in parts) for key in result["terms"]}
+            result["containment"] = "; ".join(
+                part["containment"] for part in parts if part["containment"]) or None
+    if isinstance(row, dict) and row.get("subagents_pending"):
+        result.update(status="unattributed", problems=["subagent usage pending reconcile"])
+    return result
+
+
+def _price_usage(row, table, *, fleet_module=None):
+    if not isinstance(row, dict):
+        return {"attempt_id": None, "status": "invalid", "rate": None, "terms": None,
+                "credits": None, "problems": ["row is not an object"], "containment": None}
+    result = {"attempt_id": row.get("attempt_id"), "status": "unattributed", "rate": None,
+              "terms": None, "credits": None, "problems": [], "containment": None}
+    if row.get("attributed") is not True: return result
+    fleet = fleet_module or _load_fleet_module()
+    usage = row.get("usage")
+    fields = table["ledger"]["codex_fields"]
+    problems = fleet.check_usage(usage, fields)
+    if problems:
+        result.update(status="invalid", problems=problems)
+        return result
+    if usage.get("cached_input_tokens", 0) > usage.get("input_tokens", 0):
+        result.update(status="invalid", problems=["cached_input_tokens > input_tokens"])
+        return result
+    rate = rate_at(table, "codex", row.get("model"), _parse_dt(row.get("started_at")))
+    if rate is None:
+        result.update(status="unpriced", problems=["NO_RATE"])
+        return result
+    inp, cached, out = (usage.get(k, 0) for k in ("input_tokens", "cached_input_tokens", "output_tokens"))
+    terms = {"input": (inp-cached)*rate["rate"]["input"]/1e6,
+             "cached_input": cached*rate["rate"]["cached_input"]/1e6,
+             "output": out*rate["rate"]["output"]/1e6}
+    containment = []
+    # Cached and cache-write tokens are both parts of input_tokens (OpenAI's prompt
+    # caching guide and codex-rs/codex-api/src/sse/responses.rs).
+    if "cache_write_input_tokens" in fields and cached + usage.get("cache_write_input_tokens", 0) > inp:
+        containment.append("cached_input_tokens + cache_write_input_tokens > input_tokens")
+    if "reasoning_output_tokens" in fields and usage.get("reasoning_output_tokens", 0) > out:
+        containment.append("reasoning_output_tokens > output_tokens")
+    result.update(status="priced", rate=rate, terms=terms, credits=sum(terms.values()),
+                  containment="; ".join(containment) if containment else None)
+    return result
+
+_OUTCOMES = ("solved", "escalated", "timed_out", "abandoned")
+_FIELDS = ("v", "fleet", "item", "seat", "model", "attempt", "attempt_id", "started_at", "outcome", "attributed", "stop_reason")
+def _row_error(row):
+    if not isinstance(row, dict): return "row is not an object"
+    for key in _FIELDS:
+        value = row.get(key)
+        if key == "v" and (isinstance(value, bool) or not isinstance(value, int) or value != 1): return "invalid v"
+        if key in ("fleet", "item", "seat", "model", "stop_reason") and (not isinstance(value, str) or not value): return "invalid " + key
+        if key == "attempt" and (isinstance(value, bool) or not isinstance(value, int) or value < 1): return "invalid attempt"
+        if key == "attempt_id" and (not isinstance(value, str) or value != "%s/%s/%s" % (row.get("fleet"), row.get("item"), row.get("attempt"))): return "invalid attempt_id"
+        if key == "started_at":
+            try:
+                _parse_dt(value)
+            except BudgetError:
+                return "invalid started_at"
+        if key == "outcome" and value is not None and value not in _OUTCOMES: return "invalid outcome"
+        if key == "attributed" and not isinstance(value, bool): return "invalid attributed"
+    return None
+def _diag(row, code, detail=None):
+    return {"attempt_id": row.get("attempt_id") if isinstance(row.get("attempt_id"), str) else None,
+            "seat": row.get("seat") if isinstance(row.get("seat"), str) else None,
+            "model": row.get("model") if isinstance(row.get("model"), str) else None,
+            "started_at": row.get("started_at") if isinstance(row.get("started_at"), str) else None,
+            "outcome": row.get("outcome") if isinstance(row.get("outcome"), str) else None,
+            "stop_reason": row.get("stop_reason") if isinstance(row.get("stop_reason"), str) else None,
+            "code": code, "detail": detail}
+def _in_window(row, since, now):
+    try:
+        stamp = _parse_dt(row.get("started_at"))
+        return since <= stamp <= now
+    except (BudgetError, AttributeError):
+        return True
+def _not_future(row, now):
+    try: return _parse_dt(row.get("started_at")) <= now
+    except (BudgetError, AttributeError): return True
+def _chain_rows(rows, table, *, fleet_module=None, pending_keys=()):
+    fleet = fleet_module or _load_fleet_module()
+    priced, structural, chains = {}, {}, {}
+    for row in rows:
+        error = _row_error(row)
+        if error:
+            structural[id(row)] = error
+            if (isinstance(row, dict) and isinstance(row.get("fleet"), str) and row["fleet"]
+                    and isinstance(row.get("item"), str) and row["item"]
+                    and isinstance(row.get("attempt"), int) and not isinstance(row["attempt"], bool)
+                    and row["attempt"] > 0):
+                chains.setdefault((row["fleet"], row["item"]), []).append(row)
+            continue
+        p = price_attempt(row, table, fleet_module=fleet)
+        if row["outcome"] is None:
+            p = dict(p, status="unattributed", rate=None, terms=None, credits=None,
+                     problems=[], containment=None)
+        priced[id(row)] = p
+        chains.setdefault((row["fleet"], row["item"]), []).append(row)
+    output = []
+    for key, items in chains.items():
+        items.sort(key=lambda r: r["attempt"])
+        first = items[0]
+        if first["attempt"] != 1:
+            for row in items:
+                structural[id(row)] = "task missing attempt 1"
+            continue
+        if (not isinstance(first.get("seat"), str) or not first["seat"] or
+                not isinstance(first.get("model"), str) or not first["model"]):
+            continue
+        try:
+            _parse_dt(first.get("started_at"))
+        except BudgetError:
+            continue
+        outcomes = [r.get("outcome") for r in items]
+        open_chain = any(x is None for x in outcomes) or key in pending_keys
+        contiguous = [r["attempt"] for r in items] == list(range(1, len(items)+1))
+        same_seat = all(r.get("seat") == first.get("seat") for r in items)
+        known = sum(priced[id(r)]["credits"] or 0 for r in items if id(r) in priced)
+        all_priced = all(id(r) in priced and priced[id(r)]["status"] == "priced" for r in items)
+        complete = not open_chain and contiguous and same_seat and all_priced
+        output.append({"key": key, "rows": items, "first": first, "open": open_chain,
+                       "terminal": not open_chain, "solved": items[-1].get("outcome") == "solved",
+                       "complete": complete, "known_credits": known,
+                       "unknown_cost_attempts": sum(id(r) not in priced or priced[id(r)]["status"] != "priced" for r in items),
+                       "attempts": len(items), "timeout_attempts": sum(r.get("stop_reason") == "timeout" for r in items),
+                       "priced": priced})
+    return output, priced, structural
+def task_costs(rows, table, since, now, *, fleet_module=None):
+    now, since = _now(now), _parse_dt(since)
+    chains, _, _ = _chain_rows([r for r in rows if _not_future(r, now)], table,
+                                  fleet_module=fleet_module)
+    chains = [c for c in chains if _in_window(c["first"], since, now)]
+    groups = {}
+    for chain in chains:
+        first = chain["first"]
+        key = (first["seat"], first["model"])
+        g = groups.setdefault(key, {"seat": key[0], "starting_model": key[1], "items": 0,
+            "solved_items": 0, "abandoned_items": 0, "open_items": 0, "incomplete_items": 0,
+            "attempts": 0, "timeout_attempts": 0, "unknown_cost_attempts": 0,
+            "known_credits": 0.0, "complete": True})
+        g["items"] += 1
+        g["solved_items"] += int(chain["solved"])
+        g["abandoned_items"] += int(chain["terminal"] and not chain["solved"])
+        g["open_items"] += int(chain["open"])
+        g["incomplete_items"] += int(not chain["complete"])
+        g["attempts"] += chain["attempts"]
+        g["timeout_attempts"] += chain["timeout_attempts"]
+        g["unknown_cost_attempts"] += chain["unknown_cost_attempts"]
+        g["known_credits"] += chain["known_credits"]
+        g["complete"] = g["complete"] and chain["complete"]
+    for g in groups.values():
+        g["credits_per_solved"] = g["known_credits"]/g["solved_items"] if g["complete"] and g["solved_items"] else None
+    return sorted(groups.values(), key=lambda x: (x["seat"], x["starting_model"]))
+def codex_report(rows, table, since, now, *, fleet_module=None):
+    since, now = _parse_dt(since), _now(now)
+    selected = [r for r in rows if _in_window(r, since, now)]
+    chains, priced, structural = _chain_rows(
+        [r for r in rows if _not_future(r, now)], table, fleet_module=fleet_module)
+    outcomes = dict(solved=0, escalated=0, timed_out=0, abandoned=0, open=0)
+    group_rows = {"total": selected}
+    for row in selected:
+        if isinstance(row, dict) and isinstance(row.get("seat"), str) and isinstance(row.get("model"), str):
+            group_rows.setdefault(("seat", row["seat"]), []).append(row)
+            for part in usage_rows(row):
+                if id(row) in structural:
+                    structural[id(part)] = structural[id(row)]
+                else:
+                    priced[id(part)] = price_attempt(part, table, fleet_module=fleet_module)
+                    if row.get("outcome") is None:
+                        priced[id(part)] = dict(priced[id(part)], status="unattributed", credits=None)
+                group_rows.setdefault(("model", part["model"]), []).append(part)
+                group_rows.setdefault(("pair", row["seat"], part["model"]), []).append(part)
+    invalid, unattr, unpriced, containment = [], [], [], []
+    for row in selected:
+        problem = structural.get(id(row))
+        if problem:
+            invalid.append(_diag(row, "INVALID_ROW", problem))
+            continue
+        p = priced[id(row)]
+        if p["status"] == "unattributed":
+            unattr.append(_diag(row, "UNATTRIBUTED"))
+        elif p["status"] == "unpriced":
+            unpriced.append(_diag(row, "NO_RATE"))
+        elif p["status"] == "invalid":
+            invalid.append(_diag(row, "INVALID_USAGE", "; ".join(p["problems"])))
+        if p["containment"]:
+            containment.append(_diag(row, "USAGE_CONTAINMENT", p["containment"]))
+    for diagnostics in (invalid, unattr, unpriced, containment): diagnostics.sort(key=lambda item: item["attempt_id"] or "")
+    def spend(rows, seat=None, model=None):
+        group = {"seat": seat, "model": model,
+            "attempts": sum(not row.get("_subagent_usage", False) for row in rows),
+            "outcomes": dict(outcomes),
+            "timeout_attempts": 0, "attributed_attempts": 0, "unattributed_attempts": 0,
+            "unpriced_attempts": 0, "invalid_attempts": 0,
+            "tokens": dict(input_tokens=0, cached_input_tokens=0, output_tokens=0,
+                reasoning_output_tokens=0, cache_write_input_tokens=0),
+            "known_credits": 0.0, "estimated_points": 0.0, "complete": True}
+        for row in rows:
+            outcome = row.get("outcome") if isinstance(row, dict) else None
+            attempt = not row.get("_subagent_usage", False)
+            if attempt:
+                group["outcomes"][outcome if outcome in _OUTCOMES else "open"] += 1
+                group["timeout_attempts"] += int(row.get("stop_reason") == "timeout")
+            p = priced.get(id(row))
+            if id(row) in structural:
+                group["invalid_attempts"] += int(attempt)
+                group["complete"] = False
+            elif p:
+                group["attributed_attempts"] += int(attempt and row.get("attributed") is True
+                                                    and row.get("outcome") is not None)
+                group["unattributed_attempts"] += int(attempt and p["status"] == "unattributed")
+                group["unpriced_attempts"] += int(attempt and p["status"] == "unpriced")
+                group["invalid_attempts"] += int(attempt and p["status"] == "invalid")
+                group["complete"] = group["complete"] and p["status"] == "priced"
+                if p["credits"] is not None:
+                    group["known_credits"] += p["credits"]
+                if p["status"] in ("invalid", "unattributed", "unpriced"):
+                    group["complete"] = False
+                if p["status"] in ("priced", "unpriced"):
+                    for part in usage_rows(row):
+                        for token in table["ledger"]["codex_fields"]:
+                            if token in group["tokens"]:
+                                group["tokens"][token] += part["usage"][token]
+            else:
+                group["complete"] = False
+        group["estimated_points"] = group["known_credits"]/table["sizing"]["codex_window"]["credits_per_point"]
+        return group
+    total = spend(selected)
+    by_seat = [spend(v, k[1], None) for k, v in group_rows.items() if isinstance(k, tuple) and k[0] == "seat"]
+    by_model = [spend(v, None, k[1]) for k, v in group_rows.items() if isinstance(k, tuple) and k[0] == "model"]
+    by_pair = [spend(v, k[1], k[2]) for k, v in group_rows.items() if isinstance(k, tuple) and k[0] == "pair"]
+    for g in (by_seat, by_model, by_pair):
+        g.sort(key=lambda x: (x["seat"] or "", x["model"] or ""))
+    task_seat_model = task_costs(rows, table, since, now, fleet_module=fleet_module)
+    seat_totals = {}
+    for item in task_seat_model:
+        s = seat_totals.setdefault(item["seat"], {"seat": item["seat"], "starting_model": None,
+            **{k: 0 for k in ("items", "solved_items", "abandoned_items", "open_items",
+               "incomplete_items", "attempts", "timeout_attempts", "unknown_cost_attempts")},
+            "known_credits": 0.0, "complete": True})
+        for key in ("items", "solved_items", "abandoned_items", "open_items", "incomplete_items", "attempts", "timeout_attempts", "unknown_cost_attempts"): s[key] += item[key]
+        s["known_credits"] += item["known_credits"]
+        s["complete"] &= item["complete"]
+    task_seat = sorted(seat_totals.values(), key=lambda x:x["seat"])
+    for g in task_seat: g["credits_per_solved"] = g["known_credits"]/g["solved_items"] if g["complete"] and g["solved_items"] else None
+    return {"total": total, "by_seat": by_seat, "by_model": by_model, "by_seat_model": by_pair,
+            "task_cost_by_seat": task_seat, "task_cost_by_seat_model": task_seat_model,
+            "unattributed": unattr, "unpriced": unpriced, "invalid_rows": invalid, "containment": containment}
+
+def _family(model): return re.sub(r"^gpt-[0-9][0-9.]*-", "", model) if isinstance(model, str) else None
+def estimate_fanout(rows, table, seat, model, item_count, now, *, estimate_credits=None,
+                    estimate_reason=None, pending_keys=(), fleet_module=None, kind="history"):
+    now = _now(now)
+    days = table["sizing"]["history_days"]
+    since = now - dt.timedelta(days=days)
+    candidates = [r for r in rows if _not_future(r, now)]
+    chains, priced, structural = _chain_rows(candidates, table, fleet_module=fleet_module,
+                                                pending_keys=set(pending_keys or ()))
+    cohort = [c for c in chains if c["first"]["seat"] == seat and c["first"]["model"] == model
+        and _in_window(c["first"],since,now)]
+    opened = [c for c in cohort if c["open"]]
+    terminal = [c for c in cohort if not c["open"]]
+    complete = [c for c in terminal if c["complete"]]
+    excluded = [c for c in terminal if not c["complete"]]
+    complete_credits = sum(c["known_credits"] for c in complete)
+    complete_solved = sum(c["solved"] for c in complete)
+    solved = sum(c["solved"] for c in cohort)
+    known = sum(c["known_credits"] for c in cohort)
+    strict_complete = all(c["complete"] for c in cohort) and not opened
+    history_credits = complete_credits/complete_solved*item_count if complete_solved else None
+    insufficient = None
+    if not terminal: insufficient = "no_history"
+    elif len(excluded) > table["sizing"]["max_excluded_share"]*len(terminal): insufficient = "too_many_unknown"
+    elif complete_solved < table["sizing"]["min_solved_items"]: insufficient = "too_few_solved"
+    elif history_credits is not None and history_credits <= 0: insufficient = "zero_cost_history"
+    history = {"days": days, "items": len(cohort), "solved_items": solved,
+        "known_credits": known, "complete": strict_complete,
+        "credits_per_solved": known/solved if strict_complete and solved else None,
+        "open_items": len(opened), "excluded_items": len(excluded),
+        "complete_solved": complete_solved, "complete_credits": complete_credits,
+        "insufficient_reason": insufficient}
+    # Short history: the seat's same-family rows (gpt-6-sol for gpt-6.1-sol) at this model's rate.
+    peers = sorted({r["model"] for r in candidates if isinstance(r, dict) and r.get("seat") == seat
+                    and r.get("model") != model and _family(r.get("model")) == _family(model)})
+    if insufficient and peers and (rate := rate_at(table, "codex", model, now)):
+        codex = dict(table["rates"]["codex"], **{model: {"0001-01-01": rate["rate"]}})
+        swapped = [dict(r, model=model) if isinstance(r, dict) and r.get("model") in peers else r
+                   for r in candidates]
+        family = estimate_fanout(swapped, dict(table, rates=dict(table["rates"], codex=codex)), seat,
+            model, item_count, now, estimate_credits=estimate_credits, estimate_reason=estimate_reason,
+            pending_keys=pending_keys, fleet_module=fleet_module, kind="family:" + ",".join(peers))
+        if family["history"]["insufficient_reason"] is None: return family
+    estimate = source = None
+    if insufficient is None:
+        estimate, source = history_credits, kind
+        if estimate_credits is not None:
+            estimate, source = max(estimate, estimate_credits), "max(%s,manual)" % kind
+    elif estimate_credits is not None:
+        estimate, source = estimate_credits, "manual"
+    return {"basis": BASIS, "exit_code": 2 if estimate is None else 0,
+        "decision": "estimate_required" if estimate is None else "allow",
+        "reason": insufficient or "WITHIN_WINDOW", "message": None,
+        "seat": seat, "model": model, "item_count": item_count, "history": history,
+        "history_credits": history_credits, "manual_credits": estimate_credits,
+        "estimate_source": source, "estimate_reason": estimate_reason,
+        "estimate_credits": estimate, "estimate_points": None,
+        "conversion": table["sizing"]["codex_window"], "meter_source": None, "cached_meter": None,
+        "meter_reason": None, "live": None, "operator_meter": None, "floor": None, "warnings": []}
+def validate_check_flags(*, estimate_credits, estimate_reason, meter_used_percent,
+                         meter_resets_at, meter_reason, now):
+    now = _now(now)
+    out = {}
+    if (estimate_credits is None) != (estimate_reason is None): raise BudgetError(2, "ESTIMATE_FLAGS_INCOMPLETE", "estimate flags must be supplied together")
+    if estimate_credits is not None:
+        if isinstance(estimate_credits, bool) or not isinstance(estimate_credits, (int, float)) or not math.isfinite(estimate_credits) or not 0 < estimate_credits <= 1e15: raise BudgetError(2, "ESTIMATE_CREDITS_INVALID", "estimate credits must be finite, positive and at most 1e15")
+        _reason(estimate_reason, "ESTIMATE_REASON_INVALID")
+    out.update(estimate_credits=estimate_credits, estimate_reason=estimate_reason)
+    vals = (meter_used_percent, meter_resets_at, meter_reason)
+    if any(v is None for v in vals) and not all(v is None for v in vals): raise BudgetError(2, "METER_FLAGS_INCOMPLETE", "meter flags must be supplied together")
+    if all(v is not None for v in vals):
+        if isinstance(meter_used_percent, bool) or not isinstance(meter_used_percent, (int, float)) or not math.isfinite(meter_used_percent) or not 0 <= meter_used_percent <= 100: raise BudgetError(2, "METER_PERCENT_INVALID", "meter percent must be finite from 0 to 100")
+        _reason(meter_reason, "METER_REASON_INVALID")
+        try: reset = _parse_dt(meter_resets_at, "METER_RESET_INVALID")
+        except BudgetError: raise BudgetError(2, "METER_RESET_INVALID", "meter reset must be a zoned ISO timestamp within seven days")
+        horizon = (reset-now).total_seconds()
+        if not 0 < horizon <= 7*86400+7200: raise BudgetError(2, "METER_RESET_INVALID", "meter reset must be after now and within seven days")
+        out.update(meter_used_percent=meter_used_percent, meter_resets_at=reset, meter_reason=meter_reason)
+    else:
+        out.update(meter_used_percent=None, meter_resets_at=None, meter_reason=None)
+    return out
+def _reason(value, code):
+    import unicodedata
+    if not isinstance(value, str) or not value.strip() or len(value) > 200 or any(unicodedata.category(c) == "Cc" for c in value): raise BudgetError(2, code, "reason must contain printable text of at most 200 characters")
+def preflight_log_path(ledger): return Path(ledger).parent / "preflight.jsonl"
+def read_preflight_floor(path, resets_at):
+    try:
+        target = _parse_dt(resets_at)
+        entries = []
+        with open(path, "rb") as f:
+            for no, raw in enumerate(f):
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                    pf = obj["preflight"]
+                    if not isinstance(pf, dict): continue
+                    stamp = _parse_dt(obj["now"])
+                    if pf.get("decision") not in ("allow", "warn", "refuse"): continue
+                    for source, read in (("live", pf.get("live")), ("operator", pf.get("operator_meter"))):
+                        if not isinstance(read, dict) or (source == "live" and read.get("status") != "ok"): continue
+                        reset = _parse_dt(read.get("resets_at"))
+                        if abs((reset-target).total_seconds()) <= 5400:
+                            used=read["used_percent"]
+                            if isinstance(used,bool) or not isinstance(used,(int,float)) or not math.isfinite(used) or not 0<=used<=100: continue
+                            entries.append({"used_percent": used, "resets_at": _iso(reset),
+                                "recorded_at": _iso(stamp), "source": source, "stamp": stamp, "line": no})
+                except (KeyError, TypeError, ValueError, UnicodeError, BudgetError): pass
+        if not entries: return None
+        live = [e for e in entries if e["source"] == "live"]
+        if live:
+            epoch = max(live, key=lambda e:(e["stamp"], e["line"]))["stamp"]
+            entries = [e for e in entries if e["stamp"] >= epoch]
+        return max(entries, key=lambda e:(e["used_percent"], e["stamp"], e["line"])) | {}
+    except (OSError, ValueError, TypeError, BudgetError):
+        return None
+def meter_cache_path(ledger): return Path(ledger).parent / "meter-live.json"
+def meter_account():
+    """The local Codex login the way --account reads it; None when it has no email (fail closed)."""
+    account = codex_account()
+    if account["status"] != "ok" or account["email"] is None:
+        return None
+    return {"email": account["email"], "plan": account["plan"]}
+def save_meter_cache(ledger, live, instant):
+    """Keep the newest live-ok reading taken near the wall clock; returns a failed write's warnings."""
+    if _reading(live, instant) is None or abs((_now() - instant).total_seconds()) > METER_CACHE_SKEW:
+        return []
+    account = meter_account()
+    if account is None:
+        return []
+    path = meter_cache_path(ledger)
+    old = load_meter_cache(ledger, instant)
+    if old and _parse_dt(old["measured_at"]) > _parse_dt(live["measured_at"]):
+        return []
+    try:
+        os.makedirs(path.parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".meter-live-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"v": 1, "account": account, "live": live}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except OSError:
+            os.unlink(tmp)
+            raise
+    except OSError:
+        return ["METER_CACHE_UNWRITTEN"]
+    return []
+def load_meter_cache(ledger, now):
+    """A live reading 2 h old at most, from the current Codex login, re-derived at a now near the
+    wall clock; a passed reset (rollover) is refused."""
+    if abs((_now() - now).total_seconds()) > METER_CACHE_SKEW:
+        return None
+    account = meter_account()
+    try:
+        with open(meter_cache_path(ledger), encoding="utf-8") as f:
+            obj = json.load(f)
+        live = obj["live"]
+        age = (now - _parse_dt(live["measured_at"])).total_seconds()
+        if (obj["v"] != 1 or account is None or obj["account"] != account
+                or not -METER_CACHE_SKEW <= age <= METER_CACHE_MAX_AGE):
+            return None
+        read = _reading(live, now)
+        extra = {"measured_at": _iso(live["measured_at"]), "age_seconds": age}
+        return None if read is None else read | extra
+    except (OSError, ValueError, KeyError, TypeError, BudgetError):
+        return None
+def pending_points(path, since):
+    """Points preflight.jsonl approved at or after since; an unreadable or corrupt row fails closed."""
+    total = 0.0
+    if not os.path.exists(path):
+        return total
+    with open(path, "rb") as f:
+        for raw in filter(bytes.strip, f):
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+                pf = obj["preflight"]
+                if pf["decision"] in ("allow", "warn") and _parse_dt(obj["now"]) >= since:
+                    total += pf["estimate_points"] if _number(pf["estimate_points"]) else 0
+            except (KeyError, TypeError, ValueError, UnicodeError, BudgetError):
+                raise BudgetError(2, "PREFLIGHT_LOG_CORRUPT", "preflight.jsonl has an unparseable row")
+    return total
+def _reading(live, now):
+    if not isinstance(live, dict) or live.get("status") != "ok": return None
+    try:
+        used = live["used_percent"]
+        reset = _parse_dt(live["resets_at"])
+        left = (reset-now).total_seconds()/86400
+        if isinstance(used, bool) or not isinstance(used,(int,float)) or not math.isfinite(used) or not 0 <= used <= 100 or not 0 < left <= 7+2/24: return None
+        left=min(left,7); remaining=100-used
+        return {"used_percent":used,"resets_at":_iso(reset),"remaining_points":remaining,
+                "days_left":left,"pace_points":remaining/left}
+    except (KeyError, ValueError, TypeError, BudgetError, OverflowError): return None
+def _compare(estimate, reading, conversion):
+    points = estimate/conversion
+    if reading["remaining_points"] == 0 or points > reading["remaining_points"]:
+        return "refuse", "WINDOW_EXCEEDED", 3, points
+    if points > reading["pace_points"]:
+        return "warn", "ABOVE_PACE", 0, points
+    return "allow", "WITHIN_WINDOW", 0, points
+def evaluate_preflight(estimate, live, now, *, operator=None, floor=None, cached=None):
+    now = _now(now)
+    result = dict(estimate, live=live, cached_meter=cached)
+    result["operator_meter"] = None
+    result["floor"] = None
+    result["meter_source"] = result["meter_reason"] = None
+    op = None
+    if operator:
+        reset = _parse_dt(operator["meter_resets_at"])
+        left = min(7, (reset-now).total_seconds()/86400)
+        op={"used_percent":operator["meter_used_percent"],"resets_at":_iso(reset),
+            "reason":operator["meter_reason"],"remaining_points":100-operator["meter_used_percent"],
+            "days_left":left,"pace_points":(100-operator["meter_used_percent"])/left}
+        result["operator_meter"]=op
+    hint_live = _reading(live, now)
+    if result.get("estimate_credits") is None:
+        result.update(decision="estimate_required", reason="HISTORY_INSUFFICIENT", exit_code=2,
+            message="history insufficient; pass --estimate-credits and --estimate-reason")
+        if hint_live is None and op is None and cached is None:
+            result["message"] += "; live meter unavailable; pass --meter-used-percent, --meter-resets-at and --meter-reason from the vendor's display"
+        return result
+    if hint_live is None and op is None and cached is None:
+        result.update(decision="unavailable", reason="METER_UNAVAILABLE", exit_code=2,
+            message="live meter unavailable; pass --meter-used-percent, --meter-resets-at and --meter-reason from the vendor's display")
+        return result
+    if op:
+        fallback, kind, prefix = op, "operator", "OPERATOR"
+    else:
+        fallback, kind, prefix = cached, "cached", "CACHE"
+    if hint_live is None and fallback and floor and fallback["used_percent"] < floor["used_percent"]:
+        result.update(decision="unavailable", reason=prefix + "_BELOW_RECORD", exit_code=2, message=None,
+            meter_source=kind, meter_reason=op and op["reason"],
+            floor={k: floor[k] for k in ("used_percent", "resets_at", "recorded_at", "source")})
+        return result
+    readings = []
+    if hint_live is not None:
+        readings.append(("live", hint_live, None))
+    if op is not None:
+        readings.append(("operator", op, op["reason"]))
+    if cached is not None:
+        readings.append(("cached", cached, None))
+    compared = []
+    for source, read, reason in readings:
+        decision, why, code, points = _compare(
+            result["estimate_credits"], read, result["conversion"]["credits_per_point"])
+        compared.append(({"allow":0,"warn":1,"refuse":2}[decision], source, read, reason,
+                         decision, why, code, points))
+    chosen = max(compared, key=lambda x: (x[0], x[1] == "live"))
+    _, source, read, reason, decision, why, code, points = chosen
+    result.update(decision=decision,reason=why,exit_code=code,estimate_points=points,
+        meter_source=source,meter_reason=reason,message=None)
+    if source == "cached":
+        result["warnings"] = result["warnings"] + ["METER_CACHED"]
+    return result
+
+def _error_preflight(error):
+    if isinstance(error, BudgetError): code, message = error.code, error.message
+    else:
+        code, message = "PREFLIGHT_ERROR", type(error).__name__
+    message=" ".join(str(message).replace("\r"," ").replace("\n"," ").split())
+    return {"basis":BASIS,"exit_code":2,"decision":"error","reason":code,"message":message,
+        "seat":None,"model":None,"item_count":None,"history":None,"history_credits":None,
+        "manual_credits":None,"estimate_source":None,"estimate_reason":None,"estimate_credits":None,
+        "estimate_points":None,"conversion":None,"meter_source":None,"meter_reason":None,
+        "live":None,"operator_meter":None,"floor":None,"warnings":[],"cached_meter":None}
+def check_fanout(seat, resolved, item_count, *, now=None, estimate_credits=None,
+                 estimate_reason=None, meter_used_percent=None, meter_resets_at=None,
+                 meter_reason=None, codex_bin="codex", live_timeout=10.0, ledger=None,
+                 pending_keys=None, fleet_module=None):
+    try:
+        instant = _now(now)
+        flags=validate_check_flags(estimate_credits=estimate_credits,estimate_reason=estimate_reason,
+            meter_used_percent=meter_used_percent,meter_resets_at=meter_resets_at,
+            meter_reason=meter_reason,now=instant)
+        if isinstance(item_count,bool) or not isinstance(item_count,int) or item_count < 0:
+            raise BudgetError(2,"ITEM_COUNT_INVALID","item count must be a nonnegative integer")
+        if item_count == 0:
+            return {"basis":BASIS,"exit_code":0,"decision":"skip","reason":"NO_PENDING_ITEMS",
+                "message":None,"seat":seat,"model":None,"item_count":0,"history":None,
+                "history_credits":None,"manual_credits":None,"estimate_source":None,
+                "estimate_reason":flags["estimate_reason"],"estimate_credits":None,"estimate_points":None,
+                "conversion":None,"meter_source":None,"meter_reason":None,"live":None,
+                "operator_meter":None,"floor":None,"warnings":[],"cached_meter":None}
+        table = load_budget_table()
+        model = resolved.get("model_id") if isinstance(resolved,dict) else None
+        if not isinstance(model,str) or not model: raise BudgetError(2,"MODEL_INVALID","resolved model_id is required")
+        fleet = fleet_module or _load_fleet_module()
+        path = ledger or fleet.ledger_path()
+        if os.path.isdir(path): raise OSError("ledger is a directory")
+        if os.path.exists(path) and not os.access(path,os.R_OK): raise OSError("ledger is unreadable")
+        try:
+            rows = list(fleet.fold_ledger(path, with_started_at=True).values())
+        except fleet.FleetError as exc:
+            raise BudgetError(2, exc.code, exc.message)
+        estimate = estimate_fanout(rows,table,seat,model,item_count,instant,
+            estimate_credits=flags["estimate_credits"],estimate_reason=flags["estimate_reason"],
+            pending_keys=pending_keys or (),fleet_module=fleet)
+        live = codex_live(codex_bin,live_timeout,now=instant)
+        operator = flags if flags["meter_used_percent"] is not None else None
+        floor = cached = None
+        log = preflight_log_path(path)
+        if _reading(live, instant) is not None:
+            estimate["warnings"] += save_meter_cache(path, live, instant)
+        elif operator is not None:
+            floor = read_preflight_floor(log, operator["meter_resets_at"])
+        elif live.get("reason") in METER_CACHE_REASONS:
+            cached = load_meter_cache(path, instant)
+        if cached:
+            floor = read_preflight_floor(log, cached["resets_at"])
+            # Count approvals in the 2 h before the reading; a fleet approved earlier than that and
+            # still running is not counted. Over-counting inside the window is the safe direction.
+            since = _parse_dt(cached["measured_at"]) - dt.timedelta(seconds=METER_CACHE_MAX_AGE)
+            spent = pending_points(log, since)
+            left = max(0.0, cached["remaining_points"] - spent)
+            cached.update(pending_points=spent, remaining_points=left, pace_points=left / cached["days_left"])
+        return evaluate_preflight(estimate, live, instant, operator=operator, floor=floor, cached=cached)
+    except Exception as exc:
+        return _error_preflight(exc)
+def _next_reply(buf):
+    """Split buffered bytes on newline, json.loads each line, look for id==1.
+    Returns (reply_or_None, remaining_buf, parse_error)."""
+    while b"\n" in buf:
+        raw, buf = buf.split(b"\n", 1)
+        try: item = json.loads(raw)
+        except ValueError: return None, buf, True
+        if isinstance(item, dict) and item.get("id") == 1:
+            return item, buf, False
+    return None, buf, False
+def codex_live(codex_bin="codex", timeout=10.0, *, now=None):
+    measured=_now(now)
+    base={"status":"unavailable","reason":"protocol","measured_at":_iso(measured),"plan":None,
+        "window_days":None,"used_percent":None,"resets_at":None,"limit_reached":None,
+        "remaining_points":None,"days_left":None,"pace_points":None}
+    if not isinstance(timeout,(int,float)) or isinstance(timeout,bool) or not math.isfinite(timeout) or timeout <= 0: return base
+    proc=None; selector=None; reason="protocol"; reply=None
+    deadline=time.monotonic()+timeout
+    messages=[{"jsonrpc":"2.0","method":"initialize","id":0,"params":{"clientInfo":{"name":"agent-budget","version":"0.3.0"}}},
+        {"jsonrpc":"2.0","method":"initialized","params":{}},
+        {"jsonrpc":"2.0","method":"account/rateLimits/read","id":1,"params":{}}]
+    try:
+        proc=subprocess.Popen([codex_bin,"app-server"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,start_new_session=True)
+        if time.monotonic() >= deadline:
+            reason="timeout"; base["reason"]=reason; return base
+        proc.stdin.write(("".join(json.dumps(x,separators=(",",":"))+"\n" for x in messages[:2])).encode()); proc.stdin.flush()
+        time.sleep(min(.5,max(0,deadline-time.monotonic())))
+        if time.monotonic() >= deadline:
+            reason="timeout"; base["reason"]=reason; return base
+        proc.stdin.write((json.dumps(messages[2],separators=(",",":"))+"\n").encode()); proc.stdin.flush()
+        os.set_blocking(proc.stdout.fileno(),False); selector=selectors.DefaultSelector(); selector.register(proc.stdout,selectors.EVENT_READ)
+        buf=b""
+        while time.monotonic()<deadline:
+            for key,_ in selector.select(max(0,min(.05,deadline-time.monotonic()))):
+                try: chunk=os.read(key.fd,65536)
+                except BlockingIOError: chunk=b""
+                buf+=chunk
+                reply, buf, parse_error = _next_reply(buf)
+                if parse_error:
+                    base["reason"]="protocol"; return base
+                if reply is not None: break
+            if reply is not None: break
+            if proc.poll() is not None:
+                while True:
+                    try: chunk = os.read(proc.stdout.fileno(), 65536)
+                    except BlockingIOError: break
+                    if not chunk: break
+                    buf += chunk
+                reply, buf, parse_error = _next_reply(buf)
+                if parse_error: reason = "protocol"
+                break
+        if reply is None: reason="timeout" if time.monotonic()>=deadline else "protocol"
+        elif "error" in reply: reason="rpc_error"
+        else:
+            result = reply.get("result")
+            if not isinstance(result, dict): raise ValueError()
+            limits=result.get("rateLimits")
+            if not isinstance(limits,dict): raise ValueError()
+            if any(limits.get(k) is not None and not isinstance(limits[k], dict) for k in ("primary", "secondary")):
+                raise ValueError()
+            window=next((limits.get(k) for k in ("primary","secondary")
+                if isinstance(limits.get(k),dict) and limits[k].get("windowDurationMins")==10080),None)
+            if window is None: reason="not_weekly"
+            else:
+                used=window.get("usedPercent"); epoch=window.get("resetsAt")
+                if isinstance(used,bool) or not isinstance(used,(int,float)) or not math.isfinite(used) or not 0<=used<=100 or isinstance(epoch,bool) or not isinstance(epoch,(int,float)) or not math.isfinite(epoch): reason="invalid_meter"
+                else:
+                    reset=dt.datetime.fromtimestamp(epoch,UTC); left=(reset-measured).total_seconds()/86400
+                    if left<=0: reason="stale_reset"
+                    elif (read := _reading({"status":"ok","used_percent":used,"resets_at":reset},measured)) is None: reason="invalid_meter"
+                    else:
+                        base.update(status="ok",reason=None,plan=limits.get("planType"),
+                            window_days=7,used_percent=used,resets_at=_iso(reset),
+                            limit_reached=limits.get("rateLimitReachedType"),
+                            **{k: read[k] for k in ("remaining_points","days_left","pace_points")})
+                        return base
+    except FileNotFoundError: reason="not_found"
+    except (OSError,ValueError,TypeError,OverflowError): reason="protocol"
+    finally:
+        if selector:
+            try: selector.close()
+            except OSError: pass
+        if proc:
+            for pipe in (proc.stdin,proc.stdout):
+                try:
+                    if pipe: pipe.close()
+                except OSError: pass
+            if proc.poll() is None:
+                try: os.killpg(proc.pid,signal.SIGKILL)
+                except OSError: pass
+            try: proc.wait(timeout=1)
+            except subprocess.TimeoutExpired: pass
+    base["reason"]=reason; return base
+def format_preflight(result):
+    safe=lambda v: "".join(" " if ord(c)<32 or 127<=ord(c)<=159 else c for c in str(v)).encode("ascii","replace").decode("ascii")
+    if result.get("decision")=="error": return "agent-budget: ERROR: %s: %s\n"%(safe(result["reason"]),safe(result["message"]))
+    if result.get("decision")=="skip": return "agent-budget: SKIP: no pending items\n"
+    f=lambda x,n: "unknown" if x is None else ("%.*f"%(n,x)); meter=result.get("live") if result.get("meter_source")=="live" else result.get("operator_meter")
+    if meter is None and isinstance(result.get("live"), dict) and result["live"].get("status") == "ok": meter=result["live"]
+    if meter and result.get("meter_source")=="live": meter=_reading(meter,dt.datetime.fromisoformat(meter["measured_at"].replace("Z","+00:00"))) or meter
+    cached = result.get("cached_meter") if result.get("meter_source") == "cached" else None
+    meter = cached or meter
+    label = result.get("meter_source") or "none"
+    if cached:
+        label += " age=%dm" % max(0, cached["age_seconds"] // 60)
+    estimate=f(result.get("estimate_points"),3); credits=f(result.get("estimate_credits"),3); source=result.get("estimate_source") or "none"
+    first=("agent-budget: %s: seat=%s model=%s pending=%s estimate=%s points (%s credits) source=%s meter=%s; remaining=%s points; pace=%s points/day\n" %
+        (result["decision"].upper(),safe(result.get("seat")),safe(result.get("model")),result.get("item_count"),
+         estimate,credits,source,label,
+         f(meter.get("remaining_points") if meter else None,3),f(meter.get("pace_points") if meter else None,3)))
+    h=result.get("history") or {}; conv=result.get("conversion") or {}
+    second=("agent-budget: basis=%s history=%s credits/%s solved over %sd * %s items = %s credits; excluded=%s open=%s; manual=%s reason=%s; conversion=%s credits/point (%s); " %
+        (BASIS,f(h.get("complete_credits"),3),h.get("complete_solved","unknown"),h.get("days","unknown"),
+         result.get("item_count"),f(result.get("history_credits"),3),h.get("excluded_items","unknown"),
+         h.get("open_items","unknown"),f(result.get("manual_credits"),3),safe(result.get("estimate_reason") or "none"),
+         f(conv.get("credits_per_point"),3),conv.get("status","unknown")))
+    if meter:
+        second+="meter used=%s%% reset=%s days_left=%s"%(meter["used_percent"],meter["resets_at"],f(meter["days_left"],3))
+        if result.get("operator_meter"): second+=" operator_reason="+safe(result["operator_meter"]["reason"])
+        if cached:
+            second += " cached_at=%s pending=%s" % (cached["measured_at"], f(cached.get("pending_points"), 3))
+    if result.get("floor"): second+="; floor=%s%% at %s (%s)"%(result["floor"]["used_percent"],result["floor"]["recorded_at"],result["floor"]["source"])
+    second+="; "+safe(result.get("reason") or "unknown")+"\n"; text=first+second
+    if result.get("message"): text+="agent-budget: hint: "+safe(result["message"])+"\n"
+    for warning in sorted(set(result.get("warnings",[]))): text+="agent-budget: warning: "+warning+"\n"
+    return text
+_CLAUDE_FIELDS = ("input", "flat", "cache_r", "out", "a", "b")
+_CLAUDE_BASE = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+_CLAUDE_ZERO = {"partial_output_ids": 0, "other_conflicts": 0, "cross_file_ids": 0,
+                "unkeyed": 0, "cache_write_remainder": 0}
+
+def _claude_time(value):
+    if not isinstance(value, str): return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None: parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+    except (ValueError, TypeError, OverflowError): return None
+
+def _median(values):
+    ordered = sorted(values)
+    if not ordered: return 0
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle-1] + ordered[middle]) // 2
+
+def _claude_record(obj, path, order, errors):
+    message = obj.get("message") if isinstance(obj, dict) else None
+    usage = message.get("usage") if isinstance(message, dict) else None
+    if not isinstance(usage, dict): return None
+    model = message.get("model")
+    if model == "<synthetic>": return None
+    model = model if isinstance(model, str) and model else "?"
+    values = {"input": 0, "flat": 0, "cache_r": 0, "out": 0, "a": 0, "b": 0}
+    for key, source in zip(("input", "flat", "cache_r", "out"), _CLAUDE_BASE):
+        if source in usage:
+            value = usage[source]
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0: values[key] = value
+            else: errors["invalid_usage_values"] += 1
+    split = usage.get("cache_creation")
+    has_split = isinstance(split, dict)
+    if split is not None and not has_split: errors["invalid_usage_values"] += 1
+    if has_split:
+        for key, source in (("a", "ephemeral_5m_input_tokens"), ("b", "ephemeral_1h_input_tokens")):
+            if source not in split: continue
+            value = split[source]
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0: values[key] = value
+            else: errors["invalid_usage_values"] += 1
+    ident = next((v for v in (message.get("id"), obj.get("requestId"), obj.get("uuid"))
+                  if isinstance(v, str) and v), None)
+    return {"id": ident, "path": path, "order": order, "model": model,
+            "time": _claude_time(obj.get("timestamp")), "values": values,
+            "has_split": has_split}
+
+def _claude_identity_key(record, serial):
+    return ("key", record["id"]) if record["id"] is not None else ("unkeyed", serial)
+
+def _merge_claude(records):
+    ordered = sorted(records, key=lambda r: (r["path"], r["order"]))
+    values = {key: max((r["values"][key] for r in ordered if key in ("input", "flat", "cache_r", "out") or r["has_split"]), default=0) for key in _CLAUDE_FIELDS}
+    has_split = any(r["has_split"] for r in ordered)
+    remainder = max(0, values["flat"] - values["a"] - values["b"]) if has_split else 0
+    w5 = values["a"] + remainder if has_split else values["flat"]
+    w1 = values["b"] if has_split else 0
+    model = next((r["model"] for r in ordered if r["model"] != "?"), "?")
+    times = [r["time"] for r in ordered if r["time"] is not None]
+    normalized = {"input": values["input"], "cache_w_5m": w5, "cache_w_1h": w1,
+                  "cache_r": values["cache_r"], "out": values["out"]}
+    return {"records": ordered, "values": values, "normalized": normalized,
+            "remainder": remainder, "model": model, "times": times,
+            "first_path": ordered[0]["path"], "paths": {r["path"] for r in ordered}}
+
+def _record_normalized(record):
+    v = record["values"]
+    if not record["has_split"]: w5, w1 = v["flat"], 0
+    else:
+        w5, w1 = v["a"], v["b"]
+        w5 += max(0, v["flat"] - w5 - w1)
+    return {"input": v["input"], "cache_w_5m": w5, "cache_w_1h": w1,
+            "cache_r": v["cache_r"], "out": v["out"]}
+
+def _claude_conflict(call):
+    records = call["records"]
+    if any(r["has_split"] and r["values"]["a"] + r["values"]["b"] > r["values"]["flat"] for r in records):
+        return "other"
+    normalized = [_record_normalized(r) for r in records]
+    if all(v == normalized[0] for v in normalized[1:]): return None
+    known_models = {r["model"] for r in records if r["model"] != "?"}
+    if len(known_models) > 1: return "other"
+    paths = {r["path"] for r in records}; models = {r["model"] for r in records}
+    if len(paths) == 1 and len(models) == 1 and "?" not in models:
+        stable = all(normalized[i][k] == normalized[0][k]
+                     for i in range(1, len(normalized)) for k in ("input", "cache_w_5m", "cache_w_1h", "cache_r"))
+        outputs = [v["out"] for v in normalized]
+        if stable and outputs == sorted(outputs): return "partial"
+    return "other"
+
+def _claude_point(table, model):
+    if not isinstance(model, str): return None
+    base = re.sub(r"\[[^\[\]]*\]$", "", model)
+    points = table.get("handoff", {}).get("compaction", {}).get("points", {})
+    key = max((p for p in points if base.startswith(p)), key=len, default=None)
+    return points.get(key) if key is not None else None
+
+_EPOCH, _MICRO = dt.datetime(1970, 1, 1, tzinfo=UTC), dt.timedelta(microseconds=1)
+
+def tally_cache_path():
+    state = os.environ.get("OKIT_STATE_DIR") or "~/.claude/orchestration-state"
+    return Path(state).expanduser() / "cache" / "claude-tally.json"
+
+def _claude_boundary(obj, line_no, seen, boundaries):
+    """Keep one compaction per uuid (or line), with its trigger and preTokens, or None where invalid."""
+    uuid = obj.get("uuid"); boundary_id = uuid if isinstance(uuid, str) and uuid else line_no
+    if boundary_id in seen: return
+    seen.add(boundary_id); meta = obj.get("compactMetadata"); meta = meta if isinstance(meta, dict) else {}
+    trigger, pre = meta.get("trigger"), meta.get("preTokens")
+    valid = isinstance(pre, int) and not isinstance(pre, bool) and pre >= 0
+    boundaries.append([trigger if trigger in ("auto", "manual") else None, pre if valid else None])
+
+def _claude_file(path, rel):
+    """One pass over a transcript: compact usage rows, compaction boundaries and error counts only."""
+    errors = {"read_errors": 0, "malformed_lines": 0, "invalid_usage_values": 0}
+    rows, boundaries, seen = [], [], set()
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line_no, line in enumerate(handle):
+                try: obj = json.loads(line)
+                except (ValueError, TypeError): errors["malformed_lines"] += 1; continue
+                if (isinstance(obj, dict) and obj.get("type") == "system"
+                        and obj.get("subtype") == "compact_boundary"):
+                    _claude_boundary(obj, line_no, seen, boundaries)
+                record = _claude_record(obj, rel, line_no, errors)
+                if record is None: continue
+                stamp = None if record["time"] is None else (record["time"] - _EPOCH) // _MICRO
+                rows.append([record["id"], line_no, record["model"], stamp,
+                             *(record["values"][k] for k in _CLAUDE_FIELDS), int(record["has_split"])])
+    except (OSError, UnicodeError): errors["read_errors"] += 1
+    return {"r": rows, "b": boundaries, "e": errors}
+
+def _claude_rows(entry, rel):
+    records = []
+    for ident, order, model, stamp, *values, split in entry["r"]:
+        if not (isinstance(order, int) and all(type(v) is int for v in values) and len(values) == 6
+                and (stamp is None or type(stamp) is int) and isinstance(model, str) and split in (0, 1)
+                and type(split) is int and (ident is None or isinstance(ident, str))): raise ValueError
+        records.append({"id": ident, "path": rel, "order": order, "model": model,
+            "time": None if stamp is None else _EPOCH + dt.timedelta(microseconds=stamp),
+            "values": dict(zip(_CLAUDE_FIELDS, values)), "has_split": bool(split)})
+    return records
+
+def _load_tally_cache(cache, root):
+    try:
+        with open(cache, encoding="utf-8") as handle: data = json.load(handle)
+        if data.get("v") == 2 and data.get("root") == root and isinstance(data.get("files"), dict):
+            return data["files"]
+    except (OSError, ValueError, AttributeError): pass
+    return {}
+
+def _save_tally_cache(cache, root, files):
+    try:
+        os.makedirs(cache.parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".claude-tally-", dir=cache.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"v": 2, "root": root, "files": files}, handle, separators=(",", ":"))
+            os.replace(tmp, cache)
+        except OSError: os.unlink(tmp); raise
+    except OSError: pass
+
+def claude_tally(projects, since, now, table, *, assumption_rates=None, cache=None, mix_calls=None):
+    since, now = _parse_dt(since), _now(now); root = Path(projects)
+    files = sorted(root.glob("**/*.jsonl"), key=lambda p: str(p)) if root.is_dir() else []
+    globals_, sessions = {}, {}; errors = {"read_errors": 0, "malformed_lines": 0, "invalid_usage_values": 0}
+    serial = 0; root_key = os.path.abspath(projects)
+    cache = Path(cache) if cache else None
+    old = _load_tally_cache(cache, root_key) if cache else {}; fresh = {}; dirty = False
+    for path in files:
+        rel = path.relative_to(root).as_posix(); parts = Path(rel).parts; main = len(parts) == 2
+        try: st = path.stat(); sig = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev]
+        except OSError: sig = None
+        if not os.access(path, os.R_OK): sig = None
+        entry, records = old.get(rel), None
+        if sig is not None and isinstance(entry, dict) and entry.get("k") == sig:
+            try:
+                records = _claude_rows(entry, rel); counts = {n: entry["e"][n] + 0 for n in errors}
+                bounds = [(trigger, pre) for trigger, pre in entry["b"]]
+                if not all(t in (None, "auto", "manual") and type(p) in (int, type(None)) for t, p in bounds):
+                    raise ValueError
+            except (TypeError, ValueError, KeyError, AttributeError, OverflowError): records = None
+        if records is None:
+            entry = _claude_file(path, rel); records = _claude_rows(entry, rel); dirty = True
+            counts, bounds = entry["e"], [tuple(b) for b in entry["b"]]
+        if sig is not None and not counts["read_errors"]:
+            fresh[rel] = {"k": sig, "r": entry["r"], "b": entry["b"], "e": counts}
+        for name in errors: errors[name] += counts[name]
+        if main: local = sessions.setdefault(rel, {"calls": {}, "lines": 0, "boundaries": bounds})
+        for record in records:
+            serial += 1; key = _claude_identity_key(record, serial)
+            globals_.setdefault(key, []).append(record)
+            if main: local["lines"] += 1; local["calls"].setdefault(key, []).append(dict(record, path=rel))
+    if cache and (dirty or len(fresh) != len(old)): _save_tally_cache(cache, root_key, fresh)
+
+    calls = {key: _merge_claude(value) for key, value in globals_.items()}
+    admitted = {}
+    for key, call in calls.items():
+        if not call["times"]: continue
+        if any(since <= stamp <= now for stamp in call["times"]): admitted[key] = call
+    if mix_calls is not None: mix_calls.update(admitted)
+    models = {}; checks = dict(_CLAUDE_ZERO); total_known = main_usd = sub_usd = fable_usd = 0.0
+    for key, call in admitted.items():
+        checks["unkeyed"] += int(key[0] == "unkeyed")
+        checks["cross_file_ids"] += int(len(call["paths"]) > 1 and key[0] == "key")
+        checks["cache_write_remainder"] += call["remainder"]
+        conflict = _claude_conflict(call)
+        if conflict == "partial": checks["partial_output_ids"] += 1
+        elif conflict == "other": checks["other_conflicts"] += 1
+        model, vals = call["model"], call["normalized"]
+        main_call = len(call["records"]) > 0 and len(Path(call["first_path"]).parts) == 2
+        bucket = models.setdefault(model, {"model": model, "known_usd": 0.0, "main_usd": 0.0, "sub_usd": 0.0,
+            "unpriced_calls": 0, "input": 0, "out": 0, "cache_w_5m": 0, "cache_w_1h": 0, "cache_r": 0, "msgs": 0})
+        for field in ("input", "out", "cache_w_5m", "cache_w_1h", "cache_r"): bucket[field] += vals[field]
+        bucket["msgs"] += 1
+        rate = rate_at(table, "claude", model, min(call["times"]))
+        if rate is None: bucket["unpriced_calls"] += 1; continue
+        rates = rate["rate"]
+        if assumption_rates is not None and rates.get("assumption") is not None: assumption_rates.append(rate)
+        usd = sum(vals[field] * rates[price] for field, price in (("input", "input"), ("out", "output"),
+            ("cache_w_5m", "cache_write_5m"), ("cache_w_1h", "cache_write_1h"), ("cache_r", "cache_read"))) / 1e6
+        bucket["known_usd"] += usd
+        if main_call: bucket["main_usd"] += usd; main_usd += usd
+        else: bucket["sub_usd"] += usd; sub_usd += usd
+        total_known += usd
+        if model.startswith(("claude-fable", "claude-mythos")): fable_usd += usd
+    by_model = sorted(models.values(), key=lambda v: (-v["known_usd"], v["model"]))
+    invalid_timestamp_calls = sum(not call["times"] for call in calls.values())
+    claude = {"known_usd": total_known, "main_usd": main_usd, "sub_usd": sub_usd,
+        "fable_usd": fable_usd, "fable_share": fable_usd / total_known if total_known else None,
+        "complete": not (sum(m["unpriced_calls"] for m in by_model) or any(errors.values()) or
+            invalid_timestamp_calls or checks["other_conflicts"]),
+        "unpriced_calls": sum(m["unpriced_calls"] for m in by_model), **errors,
+        "invalid_timestamp_calls": invalid_timestamp_calls, "by_model": by_model}
+
+    latest, call_counts, line_counts, contexts, min_headroom = [], [], [], [], []
+    compactions = {"auto": 0, "manual": 0}; model_counts = {}
+    for rel, local in sorted(sessions.items()):
+        local_calls = [_merge_claude(records) for records in local["calls"].values()]
+        if not any(any(since <= stamp <= now for stamp in call["times"]) for call in local_calls): continue
+        call_counts.append(len(local_calls)); line_counts.append(local["lines"])
+        contexts.extend(sum(call["normalized"][k] for k in ("input", "cache_w_5m", "cache_w_1h", "cache_r")) for call in local_calls)
+        calls_max_context = max((sum(call["normalized"][k] for k in ("input", "cache_w_5m", "cache_w_1h", "cache_r")) for call in local_calls), default=0)
+        majority = {}
+        for call in local_calls: majority[call["model"]] = majority.get(call["model"], 0) + 1
+        majority_model = min(majority, key=lambda m: (-majority[m], m)) if majority else "?"
+        mb = model_counts.setdefault(majority_model, []); mb.append(len(local_calls))
+        driver = max(local_calls, key=lambda c: min(r["order"] for r in c["records"])) if local_calls else None
+        driver_model = driver["model"] if driver else "?"
+        latest_context = sum(driver["normalized"][k] for k in ("input", "cache_w_5m", "cache_w_1h", "cache_r")) if driver else 0
+        boundary_contexts = [pre for _, pre in local["boundaries"] if pre is not None]
+        max_context = max([calls_max_context] + [sum(c["normalized"][k] for k in ("input", "cache_w_5m", "cache_w_1h", "cache_r")) for c in local_calls] + boundary_contexts)
+        counts = {"auto": 0, "manual": 0}
+        for trigger, _ in local["boundaries"]:
+            if trigger in counts: counts[trigger] += 1; compactions[trigger] += 1
+        point = _claude_point(table, driver_model); headroom = point - latest_context if point is not None else None
+        if headroom is not None: min_headroom.append(headroom)
+        latest.append({"path": rel, "model": driver_model, "api_calls": len(local_calls),
+            "context_tokens": latest_context, "max_context": max_context, "compactions": counts,
+            "compaction_point": point, "headroom": headroom})
+    model_breakdown = {model: {"n": len(counts), "calls_median": _median(counts)}
+                       for model, counts in sorted(model_counts.items())}
+    session_summary = {"n": len(latest), "calls_median": _median(call_counts),
+        "calls_max": max(call_counts, default=0), "lines_median": _median(line_counts),
+        "context_mean": sum(contexts) // len(contexts) if contexts else 0,
+        "context_max": max(contexts, default=0), "compactions": compactions,
+        "min_headroom": min(min_headroom) if min_headroom else None,
+        "model_breakdown": model_breakdown, "latest": latest}
+    return claude, session_summary, checks
+
+def fleet_roots(extra=None):
+    roots = [Path.cwd() / "logs" / "codex-fleet", Path(os.environ.get("CX_DIR", "~/.claude/codex-jobs")).expanduser() / "fleets"]
+    if "CX_FLEET_ROOTS" in os.environ:
+        roots.extend(Path(p).expanduser() for p in os.environ["CX_FLEET_ROOTS"].split(os.pathsep) if p)
+    roots.extend(Path(p).expanduser() for p in (extra or ()))
+    return list(dict.fromkeys(path.resolve() for path in roots))
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+def _legacy_stamp(row):
+    return _claude_time(row.get("ts", row.get("timestamp"))) if isinstance(row, dict) else None
+
+def _jsonl(path, counters, key):
+    try:
+        with Path(path).open(encoding="utf-8") as handle:
+            for line in handle:
+                try: value = json.loads(line)
+                except (ValueError, TypeError): counters["malformed_rows"] += 1; continue
+                yield value
+    except (OSError, UnicodeError): counters["read_errors"] += 1
+
+def _token_total(value):
+    if not isinstance(value, dict): return None
+    fields = (value.get("input_tokens"), value.get("cached_input_tokens"), value.get("output_tokens"))
+    if not all(_number(v) for v in fields): return None
+    return fields[0] - fields[1] + fields[2]
+
+def _rollout_values(path, counters, since, now):
+    values = []; valid = False
+    for row in _jsonl(path, counters, "malformed_rows"):
+        if not isinstance(row, dict): continue
+        payload = row.get("payload"); info = payload.get("info") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict) or payload.get("type") != "token_count" or not isinstance(info, dict): continue
+        total = _token_total(info.get("total_token_usage")); stamp = _claude_time(row.get("timestamp", row.get("ts")))
+        if total is None or stamp is None: continue
+        valid = True; values.append((stamp, total))
+    before = [value for stamp, value in values if stamp < since]
+    within = [value for stamp, value in values if since <= stamp <= now]
+    if not within: return valid, 0
+    return valid, max(0, within[-1] - (before[-1] if before else 0))
+
+def legacy_tally(roots, companion_state, codex_sessions, since, now, *, ledger, rows):
+    since, now = _parse_dt(since), _now(now)
+    result = {"fleet_rows": 0, "fleet_tokens": 0, "fleet_wall_s": 0.0, "fleet_unknown_rows": 0,
+        "companion_jobs": 0, "companion_tokens": 0, "companion_wall_s": 0.0, "companion_untokened": 0,
+        "read_errors": 0, "malformed_rows": 0}
+    attempt_ids = set(rows); threads = {r.get("thread_id") for r in rows.values() if isinstance(r, dict) and isinstance(r.get("thread_id"), str) and r.get("thread_id")}
+    new_path = Path(ledger).resolve() if ledger else None; seen_paths = set()
+    for root in roots:
+        resolved = Path(root).resolve()
+        if resolved in seen_paths: continue
+        seen_paths.add(resolved)
+        for path in sorted(resolved.glob("*/ledger.jsonl"), key=lambda p: str(p)) if resolved.is_dir() else []:
+            if path.resolve() == new_path: continue
+            for row in _jsonl(path, result, "malformed_rows"):
+                if not isinstance(row, dict) or (row.get("attempt_id") and row.get("attempt_id") in attempt_ids): continue
+                stamp = _legacy_stamp(row)
+                if stamp is None or not since <= stamp <= now: continue
+                result["fleet_rows"] += 1
+                if _number(row.get("tokens")): result["fleet_tokens"] += row["tokens"]
+                else: result["fleet_unknown_rows"] += 1
+                if _number(row.get("tokens")) and _number(row.get("wall_s")): result["fleet_wall_s"] += row["wall_s"]
+    state = Path(companion_state) if companion_state else Path("~/.claude/plugins/data/codex-openai-codex/state").expanduser()
+    session_root = Path(codex_sessions) if codex_sessions else Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "sessions"
+    jobs = {}; state_files = sorted(state.glob("**/state.json"), key=lambda p: str(p)) if state.is_dir() else []
+    for path in state_files:
+        try:
+            with path.open(encoding="utf-8") as handle: state_data = json.load(handle)
+        except (OSError, UnicodeError):
+            result["read_errors"] += 1
+            continue
+        except (ValueError, TypeError):
+            result["malformed_rows"] += 1
+            continue
+        if not isinstance(state_data, dict) or not isinstance(state_data.get("jobs"), list): continue
+        for job in state_data["jobs"]:
+            if not isinstance(job, dict): continue
+            thread = job.get("threadId")
+            if not isinstance(thread, str) or not thread or thread in threads: continue
+            jobs.setdefault(thread, job)
+    uuid_re = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+    start_day = (since - dt.timedelta(days=7)).date(); end_day = now.date(); all_days = []
+    day = start_day
+    while day <= end_day: all_days.append(day); day += dt.timedelta(days=1)
+    for thread, job in jobs.items():
+        created, completed = _claude_time(job.get("startedAt")), _claude_time(job.get("completedAt"))
+        in_window = any(stamp is not None and since <= stamp <= now for stamp in (created, completed))
+        if not in_window: continue
+        result["companion_jobs"] += 1
+        if created is not None and completed is not None:
+            result["companion_wall_s"] += max(0, (completed-created).total_seconds())
+        contribution = 0; valid = False
+        if uuid_re.fullmatch(thread):
+            for day in all_days:
+                folder = session_root / ("%04d" % day.year) / ("%02d" % day.month) / ("%02d" % day.day)
+                for path in sorted(folder.glob("rollout-*-" + thread + ".jsonl"), key=lambda p: str(p)) if folder.is_dir() else []:
+                    found, delta = _rollout_values(path, result, since, now)
+                    valid = valid or found; contribution += delta
+        if valid: result["companion_tokens"] += contribution
+        else: result["companion_untokened"] += 1
+    return result
+
+def codex_account(auth_path=None):
+    key_present = isinstance(os.environ.get("OPENAI_API_KEY"), str) and bool(os.environ.get("OPENAI_API_KEY"))
+    path = Path(auth_path) if auth_path is not None else Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "auth.json"
+    base = {"status": "unavailable", "reason": "no_auth_file", "email": None, "auth_mode": None,
+            "plan": None, "default_org": None, "org_count": 0, "api_key_present": key_present, "active_until": None}
+    try:
+        with path.open(encoding="utf-8") as handle: auth = json.load(handle)
+    except FileNotFoundError: return base
+    except (OSError, ValueError, TypeError): base.update(status="partial", reason="unreadable_claims"); return base
+    if not isinstance(auth, dict): base.update(status="partial", reason="unreadable_claims"); return base
+    base["auth_mode"] = auth.get("auth_mode") if isinstance(auth.get("auth_mode"), str) else None
+    tokens = auth.get("tokens"); token = tokens.get("id_token") if isinstance(tokens, dict) else None
+    if not isinstance(token, str) or not token:
+        base.update(status="partial", reason="no_id_token"); return base
+    try:
+        pieces = token.split(".")
+        if len(pieces) != 3: raise ValueError()
+        payload = pieces[1].encode("ascii")
+        payload += b"=" * (-len(payload) % 4)
+        claims = json.loads(base64.b64decode(payload, altchars=b"-_", validate=True))
+        if not isinstance(claims, dict): raise ValueError()
+    except (ValueError, TypeError, UnicodeError, binascii.Error):
+        base.update(status="partial", reason="unreadable_claims"); return base
+    claim = claims.get("https://api.openai.com/auth"); claim = claim if isinstance(claim, dict) else {}
+    orgs = claim.get("organizations"); orgs = [org for org in orgs if isinstance(org, dict)] if isinstance(orgs, list) else []
+    default = next((org for org in orgs if org.get("is_default") is True), None)
+    active = claim.get("chatgpt_subscription_active_until")
+    base.update(status="ok", reason=None, email=claims.get("email") if isinstance(claims.get("email"), str) else None,
+        plan=claim.get("chatgpt_plan_type") if isinstance(claim.get("chatgpt_plan_type"), str) else None,
+        default_org=default.get("title") if default and isinstance(default.get("title"), str) else None,
+        org_count=len(orgs), active_until=active[:10] if isinstance(active, str) else None)
+    return base
+
+def ccusage_check(ccusage_usd, claude, since, until):
+    if ccusage_usd is None: return None
+    if not _number(ccusage_usd): raise BudgetError(2, "CCUSAGE_INVALID", "ccusage USD must be finite and nonnegative")
+    known = claude.get("known_usd", 0.0); delta = ccusage_usd - known
+    relative = abs(delta) / max(ccusage_usd, known, 0.01)
+    # Strict thresholds, with a float epsilon so an exact 0.01 or 5% boundary does not diverge.
+    diverged = abs(delta) - 0.01 > 1e-9 and relative - 0.05 > 1e-9
+    return {"since": _iso(since), "until": _iso(until), "ccusage_usd": ccusage_usd,
+            "computed_usd": known, "delta_usd": delta, "diverged": diverged}
+
+def build_report(args, *, now):
+    now = _now(now); since = now - dt.timedelta(days=args.days); table = load_budget_table(); fleet = _load_fleet_module(); path = args.ledger or fleet.ledger_path()
+    if os.path.isdir(path): raise BudgetError(2, "LEDGER_UNREADABLE", "ledger path is a directory")
+    if os.path.exists(path) and not os.access(path, os.R_OK): raise BudgetError(2, "LEDGER_UNREADABLE", "ledger is unreadable")
+    rows = list(fleet.fold_ledger(path, with_started_at=True).values())
+    live = codex_live(args.codex_bin, args.live_timeout, now=now) if args.live else None
+    unwritten = save_meter_cache(path, live, now)
+    codex = codex_report(rows, table, since, now, fleet_module=fleet)
+    projects = args.projects or os.path.expanduser("~/.claude/projects")
+    assumption_rates = []
+    claude, sessions, checks = claude_tally(projects, since, now, table, assumption_rates=assumption_rates,
+                                            cache=tally_cache_path())
+    roots = fleet_roots(args.fleet_root)
+    companion = args.companion_state or os.path.expanduser("~/.claude/plugins/data/codex-openai-codex/state")
+    rollouts = args.codex_sessions or (Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "sessions")
+    legacy = legacy_tally(roots, companion, rollouts, since, now, ledger=path, rows={r["attempt_id"]: r for r in rows if isinstance(r, dict) and isinstance(r.get("attempt_id"), str)})
+    account = codex_account() if args.account else None
+    ccusage = ccusage_check(args.ccusage_usd, claude, since, now)
+    warnings = set()
+    if table["sizing"]["codex_window"].get("status") == "PROVISIONAL": warnings.add("PROVISIONAL_CONVERSION")
+    assumption_candidates = (price_attempt(r, table, fleet_module=fleet) for r in rows
+        if isinstance(r, dict) and not _row_error(r) and _in_window(r, since, now) and r.get("attributed") is True)
+    if any(part["status"] == "priced" and part["rate"]["rate"].get("assumption")
+           for priced in assumption_candidates for part in priced.get("components", [priced])):
+        warnings.add("RATE_ASSUMPTION")
+    if assumption_rates: warnings.add("RATE_ASSUMPTION")
+    if codex["unattributed"]: warnings.add("UNATTRIBUTED_USAGE")
+    if codex["unpriced"]: warnings.add("UNKNOWN_PRICE")
+    if codex["invalid_rows"]: warnings.add("INVALID_LEDGER_ROW")
+    if codex["containment"]: warnings.add("USAGE_CONTAINMENT")
+    if claude["read_errors"]: warnings.add("CLAUDE_READ_ERRORS")
+    if claude["malformed_lines"]: warnings.add("CLAUDE_READ_ERRORS")
+    if claude["invalid_usage_values"]: warnings.add("CLAUDE_INVALID_USAGE")
+    if claude["invalid_timestamp_calls"]: warnings.add("CLAUDE_INVALID_TIMESTAMPS")
+    if claude["unpriced_calls"]: warnings.add("CLAUDE_UNPRICED")
+    if checks["partial_output_ids"] or checks["other_conflicts"]: warnings.add("CLAUDE_USAGE_CONFLICT")
+    if legacy["read_errors"]: warnings.add("LEGACY_READ_ERRORS")
+    if live and live["status"] == "unavailable": warnings.add("LIVE_UNAVAILABLE")
+    warnings.update(unwritten)
+    if account and account["status"] != "ok": warnings.add("ACCOUNT_UNAVAILABLE")
+    if ccusage and ccusage["diverged"]: warnings.add("CCUSAGE_DIVERGED")
+    return {"v": 1, "generated_at": _iso(now), "since": _iso(since), "until": _iso(now), "days": args.days,
+        "basis": BASIS + "+dedup-4term-path-1h", "conversion": table["sizing"]["codex_window"],
+        "codex": codex, "claude": claude, "sessions": sessions, "checks": checks,
+        "legacy": legacy, "live": live, "account": account, "ccusage": ccusage, "warnings": sorted(warnings)}
+
+def _safe(value):
+    if value is None: return "unknown"
+    return "".join(" " if ord(c) < 32 or 127 <= ord(c) <= 159 else c for c in str(value)).encode("ascii", "replace").decode("ascii")
+
+def _fmt(value, places=0):
+    if value is None: return "unknown"
+    return ("%.*f" % (places, value)) if places else str(int(value))
+
+def format_report(report, *, brief=False):
+    claude, codex, sessions = report["claude"], report["codex"], report["sessions"]
+    total = codex["total"]; points = claude["fable_share"]
+    split_main = claude["main_usd"] / claude["known_usd"] * 100 if claude["known_usd"] else 0
+    split_sub = claude["sub_usd"] / claude["known_usd"] * 100 if claude["known_usd"] else 0
+    fable = (_fmt(points * 100, 1) + "%") if points is not None else "n/a"
+    lines = ["AGENT-BUDGET %dd [%s]: claude $%.2f API-equiv (main $%.2f | subagents $%.2f; split %.1f%%/%.1f%%; fable-family %s; complete=%s) | codex %.3f credits ~%.3f points; attempts %d; unattributed %d; unpriced %d; invalid %d" %
+        (report["days"], report["basis"], claude["known_usd"], claude["main_usd"], claude["sub_usd"], split_main, split_sub, fable,
+         claude["complete"], total["known_credits"], total["estimated_points"], total["attempts"], total["unattributed_attempts"], total["unpriced_attempts"], total["invalid_attempts"])]
+    lines.append("  claude sessions %dd: %d main | calls median %d max %d | lines median %d | context/call mean %d max %d | compactions auto %d manual %d | min headroom %s" %
+        (report["days"], sessions["n"], sessions["calls_median"], sessions["calls_max"], sessions["lines_median"], sessions["context_mean"], sessions["context_max"],
+         sessions["compactions"]["auto"], sessions["compactions"]["manual"], _fmt(sessions["min_headroom"])))
+    breakdown = ["%s %d (median %d)" % (_safe(model), data["n"], data["calls_median"]) for model, data in sessions["model_breakdown"].items()]
+    lines.append("  claude session models: " + (" | ".join(breakdown) if breakdown else "none"))
+    check = report["checks"]
+    lines.append("  claude usage check: partial-output ids %d | other conflicts %d | cross-file ids %d | unkeyed %d | cache-write remainder %d" %
+        (check["partial_output_ids"], check["other_conflicts"], check["cross_file_ids"], check["unkeyed"], check["cache_write_remainder"]))
+    conversion = report["conversion"]
+    lines.append("  codex week: %s .. %s; conversion %.3f credits/point (%s); complete=%s" %
+        (report["since"], report["until"], conversion["credits_per_point"], conversion["status"], total["complete"]))
+    legacy = report["legacy"]
+    lines.append("  legacy codex: fleet rows %d, known tokens %s, unknown rows %d | companion jobs %d, known tokens %s, untokened %d | tokens-used basis; incomplete; excluded from credits" %
+        (legacy["fleet_rows"], _fmt(legacy["fleet_tokens"]), legacy["fleet_unknown_rows"], legacy["companion_jobs"], _fmt(legacy["companion_tokens"]), legacy["companion_untokened"]))
+    if not brief:
+        for group in claude["by_model"]:
+            lines.append("  claude %s: $%.2f input %d out %d cache-w 5m %d 1h %d cache-r %d msgs %d; unpriced %d" %
+                (_safe(group["model"]), group["known_usd"], group["input"], group["out"], group["cache_w_5m"], group["cache_w_1h"], group["cache_r"], group["msgs"], group["unpriced_calls"]))
+        for heading, groups in (("seat", codex["by_seat"]), ("model", codex["by_model"]), ("seat/model", codex["by_seat_model"])):
+            for group in groups:
+                label = _safe(group["seat"]) if heading == "seat" else _safe(group["model"]) if heading == "model" else _safe(group["seat"]) + "/" + _safe(group["model"])
+                lines.append("  codex %s %s: %.3f credits ~%.3f points; attempts %d timeouts %d; complete=%s" %
+                    (heading, label, group["known_credits"], group["estimated_points"], group["attempts"], group["timeout_attempts"], group["complete"]))
+        for group in codex["task_cost_by_seat_model"]:
+            model = group["starting_model"] or "*"; cost = "n/a" if group["credits_per_solved"] is None else "%.3f" % group["credits_per_solved"]
+            lines.append("  codex task cost (starts in window) %s/%s: %.3f / solved %d = %s credits/solved; items %d incomplete %d" %
+                (_safe(group["seat"]), _safe(model), group["known_credits"], group["solved_items"], cost, group["items"], group["incomplete_items"]))
+        for label, values in (("unattributed", codex["unattributed"]), ("unpriced", codex["unpriced"]), ("invalid", codex["invalid_rows"]), ("containment", codex["containment"])):
+            for row in values:
+                if label == "unattributed": text = "%s: %s/%s outcome=%s stop=%s" % (row["attempt_id"], row["seat"], row["model"], row["outcome"], row["stop_reason"])
+                elif label == "unpriced": text = "%s: %s/%s at %s" % (row["attempt_id"], row["seat"], row["model"], row["started_at"])
+                elif label == "invalid": text = "%s: %s %s" % (row["attempt_id"], row["code"], row["detail"])
+                else: text = "%s: %s" % (row["attempt_id"], row["detail"])
+                lines.append("  codex %s %s" % (label, _safe(text)))
+    account, live, ccusage = report["account"], report["live"], report["ccusage"]
+    if account:
+        line = "codex account: %s auth_mode=%s plan=%s default_org=%s orgs=%s api_key=%s active_until=%s status=%s" % (
+            _safe(account["email"]), _safe(account["auth_mode"]), _safe(account["plan"]), _safe(account["default_org"]), _fmt(account["org_count"]),
+            "yes" if account["api_key_present"] else "no", _safe(account["active_until"]), account["status"])
+        if account["reason"]: line += " reason=" + _safe(account["reason"])
+        lines.append(line)
+    if live:
+        if live["status"] != "ok": lines.append("codex live: unavailable (%s)" % _safe(live["reason"]))
+        else: lines.append("codex live: plan=%s window=7d used=%s%% resets=%s limit_reached=%s remaining=%s points pace=%s/day days_left=%s" %
+            (_safe(live["plan"]), _fmt(live["used_percent"], 1), _safe(live["resets_at"]), _safe(live["limit_reached"]),
+             _fmt(live["remaining_points"], 3), _fmt(live["pace_points"], 3), _fmt(live["days_left"], 3)))
+    if ccusage:
+        lines.append("ccusage cross-check %s .. %s: claude $%.2f vs ccusage $%.2f; delta $%.2f" %
+            (ccusage["since"], ccusage["until"], ccusage["computed_usd"], ccusage["ccusage_usd"], ccusage["delta_usd"]))
+    lines.extend("warning: " + code for code in report["warnings"])
+    return "\n".join(lines) + "\n"
+def build_parser():
+    p=argparse.ArgumentParser(prog="agent-budget"); p.add_argument("--days",type=int); p.add_argument("--now")
+    p.add_argument("--ledger"); p.add_argument("--projects"); p.add_argument("--fleet-root",action="append")
+    p.add_argument("--companion-state"); p.add_argument("--codex-sessions")
+    p.add_argument("--live",action="store_true"); p.add_argument("--live-timeout",type=float,default=10.0)
+    p.add_argument("--codex-bin",default="codex"); p.add_argument("--account",action="store_true")
+    p.add_argument("--ccusage-usd",type=float); p.add_argument("--brief",action="store_true"); p.add_argument("--json",action="store_true")
+    p.add_argument("--check",action="store_true"); p.add_argument("--kind"); p.add_argument("--item-count",type=int)
+    p.add_argument("--estimate-credits",type=float); p.add_argument("--estimate-reason")
+    p.add_argument("--meter-used-percent",type=float); p.add_argument("--meter-resets-at"); p.add_argument("--meter-reason")
+    return p
+def main(argv=None):
+    parser=build_parser()
+    try:
+        try: args=parser.parse_args(argv)
+        except SystemExit as exc:
+            if exc.code == 0: return 0
+            wants_json = "--json" in (argv if argv is not None else sys.argv[1:])
+            if wants_json: print(json.dumps({"v":1,"error":{"exit_code":2,"code":"INVALID_ARGUMENT","message":"invalid command line"}}))
+            else: sys.stderr.write("agent-budget: INVALID_ARGUMENT: invalid command line\n")
+            return 2
+        now=_now(args.now)
+        if not math.isfinite(args.live_timeout) or args.live_timeout <= 0: raise BudgetError(2,"LIVE_TIMEOUT_INVALID","live timeout must be finite and positive")
+        flags=validate_check_flags(estimate_credits=args.estimate_credits,estimate_reason=args.estimate_reason,
+            meter_used_percent=args.meter_used_percent,meter_resets_at=args.meter_resets_at,
+            meter_reason=args.meter_reason,now=now)
+        if args.check:
+            if args.kind is None or args.item_count is None: raise BudgetError(2,"CHECK_FLAGS_INCOMPLETE","--check requires --kind and --item-count")
+            if any((args.days is not None,args.projects,args.fleet_root,args.companion_state,args.codex_sessions,args.live,args.account,args.ccusage_usd is not None,args.brief)): raise BudgetError(2,"REPORT_FLAGS_IN_CHECK","report-only flags cannot be used with --check")
+            kind = _load_kind_module()
+            try:
+                table = kind.resolve_table(kind.seat.load_table(), _iso(now))
+                resolved = kind.resolve_kind(table, args.kind, dispatch="codex")
+            except kind.seat.SeatError as exc:
+                raise BudgetError(2, exc.code, exc.message)
+            result=check_fanout(args.kind,resolved,args.item_count,now=now,**flags,codex_bin=args.codex_bin,
+                live_timeout=args.live_timeout,ledger=args.ledger,
+                fleet_module=kind.cohort_fleet(_load_fleet_module(), resolved))
+            if args.json: print(json.dumps({"v":1,"preflight":result},allow_nan=False))
+            else: sys.stdout.write(format_preflight(result))
+            return result["exit_code"]
+        if args.kind is not None or args.item_count is not None or args.estimate_credits is not None or args.estimate_reason is not None or args.meter_used_percent is not None or args.meter_resets_at is not None or args.meter_reason is not None: raise BudgetError(2,"CHECK_FLAGS_IN_REPORT","check-only flags require --check")
+        if args.days is None: args.days=7
+        if args.days < 1 or args.days > 3650: raise BudgetError(2,"DAYS_INVALID","days must be from 1 to 3650")
+        report=build_report(args,now=now)
+        if args.json: print(json.dumps(report,allow_nan=False))
+        else: sys.stdout.write(format_report(report,brief=args.brief))
+        return 0
+    except BudgetError as exc:
+        if "args" in locals() and getattr(args,"json",False): print(json.dumps({"v":1,"error":{"exit_code":exc.exit_code,"code":exc.code,"message":exc.message}},allow_nan=False))
+        else:
+            sys.stderr.write("agent-budget: %s: %s\n"%(exc.code,exc.message))
+        return exc.exit_code
+    except Exception as exc:
+        err=BudgetError(2,"INPUT_ERROR",type(exc).__name__)
+        if "args" in locals() and getattr(args,"json",False): print(json.dumps({"v":1,"error":{"exit_code":2,"code":err.code,"message":err.message}}))
+        else: sys.stderr.write("agent-budget: %s: %s\n"%(err.code,err.message))
+        return 2
+if __name__ == "__main__": raise SystemExit(main())

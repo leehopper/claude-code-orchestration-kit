@@ -1,0 +1,6 @@
+#!/bin/sh
+# Refuses auth files, ledgers, transcripts and Codex rollouts in every commit about to be
+# pushed, on every ref in the push, not only the one checked out. Enable once per clone:
+#   git config core.hooksPath .githooks
+kit="$(cd "$(dirname "$0")/.." && pwd)"
+exec python3 "$kit/bin/check-paths" --pushed

@@ -1,0 +1,259 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://orchestration-kit/seats.schema.json",
+  "title": "seats.json",
+  "description": "Task-kind routing, model policy, budget and pricing data.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "_doc", "table_version", "plugin", "engine_mode", "engine_modes", "models", "tiers",
+    "effort_order", "rules", "notes", "sizing", "state_dir",
+    "ledger", "handoff", "rates", "task_kinds"
+  ],
+  "properties": {
+    "_doc": {"type": "string"},
+    "table_version": {"type": "integer", "const": 1},
+    "plugin": {"type": "string", "const": "orchestration-kit"},
+    "engine_mode": {"type": "string"},
+    "engine_mode_until": {"type": "string"},
+    "engine_mode_after": {"type": "string"},
+    "engine_modes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["both", "claude_only"],
+      "properties": {
+        "both": {"type": "array", "items": {"enum": ["codex", "claude"]}},
+        "claude_only": {"type": "array", "items": {"enum": ["codex", "claude"]}}
+      }
+    },
+    "models": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[a-z][a-z0-9_]*$"},
+      "additionalProperties": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"}
+    },
+    "tiers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["claude", "codex"],
+      "properties": {
+        "claude": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}},
+        "codex": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}}
+      }
+    },
+    "effort_order": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string"}
+    },
+    "rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subagent_forbid", "never_default_effort",
+        "workflow_effort_cap", "agent_tool_aliases"
+      ],
+      "properties": {
+        "subagent_forbid": {"type": "array", "items": {"type": "string"}},
+        "never_default_effort": {"type": "array", "items": {"type": "string"}},
+        "workflow_effort_cap": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[a-z][a-z0-9_]*$"},
+          "additionalProperties": {"type": "string"}
+        },
+        "agent_tool_aliases": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "notes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "choose_by", "codex_runs_only_from", "auth", "subagent_model_force",
+        "workflow_effort_cap_reason"
+      ],
+      "properties": {
+        "choose_by": {"type": "string"},
+        "codex_runs_only_from": {"type": "string"},
+        "auth": {"type": "string"},
+        "subagent_model_force": {"type": "string"},
+        "workflow_effort_cap_reason": {"type": "string"}
+      }
+    },
+    "task_kinds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["read", "review", "build", "deep_build", "draft", "judge"],
+      "properties": {
+        "read": {"$ref": "#/$defs/task_kind"},
+        "review": {"$ref": "#/$defs/task_kind"},
+        "build": {"$ref": "#/$defs/task_kind"},
+        "deep_build": {"$ref": "#/$defs/task_kind"},
+        "draft": {"$ref": "#/$defs/task_kind"},
+        "judge": {"$ref": "#/$defs/task_kind"}
+      }
+    },
+    "sizing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["_note", "codex_window", "history_days", "min_solved_items", "max_excluded_share", "pre_fanout_check", "_status"],
+      "properties": {
+        "_note": {"type": "string"},
+        "codex_window": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["credits_per_point", "effective_from", "source", "status"],
+          "properties": {
+            "credits_per_point": {"type": "number", "minimum": 0.000001},
+            "effective_from": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+            "source": {"type": "string", "pattern": "\\S"},
+            "status": {"enum": ["PROVISIONAL", "MEASURED"]}
+          }
+        },
+        "history_days": {"type": "integer", "minimum": 1},
+        "min_solved_items": {"type": "integer", "minimum": 1},
+        "max_excluded_share": {"type": "number", "minimum": 0.000001},
+        "pre_fanout_check": {"type": "string"},
+        "_status": {"type": "string"}
+      }
+    },
+    "state_dir": {"type": "string"},
+    "ledger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "codex_fields", "source", "claude_fields", "claude_source", "per_attempt",
+        "report", "reconcile", "codex_ephemeral"
+      ],
+      "properties": {
+        "codex_fields": {"type": "array", "items": {"type": "string"}},
+        "source": {"type": "string"},
+        "claude_fields": {"type": "array", "items": {"type": "string"}},
+        "claude_source": {"type": "string"},
+        "per_attempt": {"type": "array", "items": {"type": "string"}},
+        "report": {"type": "string"},
+        "reconcile": {"type": "string"},
+        "codex_ephemeral": {"type": "string"}
+      }
+    },
+    "handoff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision", "context_is", "compaction", "at_breakpoint", "at_compaction"],
+      "properties": {
+        "decision": {"type": "string"},
+        "context_is": {"type": "string"},
+        "compaction": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["_source", "points"],
+          "properties": {
+            "_source": {"type": "string"},
+            "points": {
+              "type": "object",
+              "propertyNames": {"pattern": "^claude-[a-z0-9.-]+$"},
+              "additionalProperties": {"type": "integer", "minimum": 1}
+            }
+          }
+        },
+        "at_breakpoint": {"type": "string"},
+        "at_compaction": {"type": "string"}
+      }
+    },
+    "rates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["_source", "codex", "claude"],
+      "properties": {
+        "_source": {"type": "string"},
+        "codex": {
+          "type": "object",
+          "propertyNames": {"pattern": "^gpt-[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "additionalProperties": {"$ref": "#/$defs/codex_rate_history"}
+        },
+        "claude": {
+          "type": "object",
+          "propertyNames": {"pattern": "^claude-[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "additionalProperties": {"$ref": "#/$defs/claude_rate_history"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "task_kind": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["codex", "claude", "step_up"],
+      "properties": {
+        "codex": {"$ref": "#/$defs/kind_profile"},
+        "claude": {"$ref": "#/$defs/kind_profile"},
+        "step_up": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["codex", "claude"],
+          "properties": {
+            "codex": {"$ref": "#/$defs/column"},
+            "claude": {"$ref": "#/$defs/column"}
+          }
+        }
+      }
+    },
+    "kind_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "effort"],
+      "properties": {
+        "model": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "effort": {"enum": ["low", "medium", "high", "xhigh"]}
+      }
+    },
+    "codex_rate_history": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+      "additionalProperties": {"$ref": "#/$defs/codex_rate"}
+    },
+    "claude_rate_history": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+      "additionalProperties": {"$ref": "#/$defs/claude_rate"}
+    },
+    "codex_rate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "cached_input", "output", "source", "assumption"],
+      "properties": {
+        "input": {"type": "number", "minimum": 0},
+        "cached_input": {"type": "number", "minimum": 0},
+        "output": {"type": "number", "minimum": 0},
+        "source": {"type": "string", "pattern": "\\S"},
+        "assumption": {"type": ["string", "null"]}
+      }
+    },
+    "claude_rate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "cache_write_5m", "cache_write_1h", "cache_read", "output", "source", "assumption"],
+      "properties": {
+        "input": {"type": "number", "minimum": 0},
+        "cache_write_5m": {"type": "number", "minimum": 0},
+        "cache_write_1h": {"type": "number", "minimum": 0},
+        "cache_read": {"type": "number", "minimum": 0},
+        "output": {"type": "number", "minimum": 0},
+        "source": {"type": "string", "pattern": "\\S"},
+        "assumption": {"type": ["string", "null"]}
+      }
+    },
+    "column": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["model", "effort"],
+          "properties": {
+            "model": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+            "effort": {"type": "string"}
+          }
+        }
+      ]
+    }
+  }
+}

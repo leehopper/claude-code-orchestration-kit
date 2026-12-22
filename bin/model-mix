@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Seven-day model mix from deduplicated Claude transcripts and the kit's Codex ledger."""
+import argparse
+from importlib import machinery, util
+import os
+from pathlib import Path
+import sys
+
+loader = machinery.SourceFileLoader("model_mix_budget", str(Path(__file__).with_name("agent-budget")))
+B = util.module_from_spec(util.spec_from_loader(loader.name, loader))
+loader.exec_module(B)
+FIELDS = ("input", "cache_w_5m", "cache_w_1h", "cache_r", "out")
+LEGACY_AGENTS = tuple((
+    "build-bounded build-refactor bulk-read closure-lens diagnose draft-routine draft-structured "
+    "executor final-judge fix-hard fix-mechanical fix-mid fold gauntlet-review recall recon-large "
+    "recon-small records-draft red-team refute-lens review-lens skeptic summarizer validator"
+).split())
+PATHS = ("driver", "gauntlet", "seated", "unseated", "other/unknown")
+
+
+def model_mix(*, projects=None, ledger=None, now=None, full=False, dispatch=None):
+    now = B._now(now)
+    since = now - B.dt.timedelta(days=7)
+    table = B.load_budget_table()
+    projects = projects or os.path.expanduser("~/.claude/projects")
+    calls = {}
+    claude, _, _ = B.claude_tally(projects, since, now, table, cache=B.tally_cache_path(), mix_calls=calls)
+    fleet = B._load_fleet_module()
+    ledger = ledger or fleet.ledger_path()
+    if Path(ledger).is_dir():
+        raise OSError("ledger path is a directory")
+    rows = list(fleet.fold_ledger(ledger, with_started_at=True).values())
+    codex = B.codex_report(rows, table, since, now, fleet_module=fleet)
+    dispatch = Path(dispatch) if dispatch else B.tally_cache_path().parent.parent / "dispatch"
+    types = {}
+    errors = dict(read_errors=0, malformed_rows=0)
+    invalid = (sum(bool(B._row_error(r)) for r in B._jsonl(ledger, errors, None))
+               if Path(ledger).exists() else 0)
+    errors["malformed_rows"] += invalid
+    gauntlets = {r["session_id"] for p in Path(fleet.state_dir(), "gauntlet").glob("*/*/session.json")
+                 for r in B._jsonl(p, errors, None) if isinstance(r, dict)
+                 and isinstance(r.get("session_id"), str)}
+    for path in sorted(dispatch.glob("*.jsonl")):
+        for row in B._jsonl(path, errors, None):
+            if isinstance(row, dict) and row.get("kind") == "agent" and isinstance(row.get("id"), str):
+                kind = row.get("agent_type")
+                if isinstance(kind, str) and kind:
+                    types.setdefault((path.stem, row["id"]), set()).add(kind)
+    names = tuple(name.replace("_", "-") for name in table["task_kinds"]) + LEGACY_AGENTS
+    seated = {table["plugin"] + ":" + name for name in names}
+    shown = {*table["models"].values(), "unknown"}  # always printed; other rated models only with usage
+    models = {m: [0, 0, 0] for m in sorted(shown | {*table["rates"]["codex"], *table["rates"]["claude"]})}
+    tokens = {p: dict.fromkeys(FIELDS, 0) for p in PATHS}
+    agents = {}
+    main = other = unseated_opus = 0
+    for call in calls.values():
+        parts = Path(call["first_path"]).parts
+        model = call["model"] if call["model"] in models else "unknown"
+        path = "other/unknown"
+        if len(parts) == 2:
+            path = "gauntlet" if Path(parts[1]).stem in gauntlets else "driver"
+            main += 1
+            models[model][0] += 1
+        elif len(parts) >= 4 and parts[2] == "subagents" and Path(parts[-1]).stem.startswith("agent-"):
+            key = (parts[1], Path(parts[-1]).stem[6:])
+            agents.setdefault(key, set()).add(call["model"])
+            kinds = types.get(key, set())
+            kind = next(iter(kinds)) if len(kinds) == 1 else None
+            if kind:
+                path = "gauntlet" if kind.startswith("code-gauntlet:") else (
+                    "seated" if kind in seated else "unseated")
+        else:
+            other += 1
+        for field in FIELDS:
+            tokens[path][field] += call["normalized"][field]
+    for key, used in agents.items():
+        for model in {m if m in models else "unknown" for m in used}:
+            models[model][1] += 1
+        kinds = types.get(key, set())
+        if len(kinds) == 1 and not next(iter(kinds)).startswith("code-gauntlet:") and not kinds & seated:
+            unseated_opus += int(any(m.startswith("claude-opus-") for m in used))
+    for group in codex["by_model"]:
+        model = group["model"] if group["model"] in models else "unknown"
+        models[model][2] += group["attempts"]
+    models["unknown"][2] += codex["total"]["attempts"] - sum(g["attempts"] for g in codex["by_model"])
+    sums = {p: sum(v.values()) for p, v in tokens.items()}
+    total = sum(sums.values())
+    covered = total - sums["other/unknown"]
+    unknown_agents = sum(len(types.get(k, ())) != 1 for k in agents)
+    complete = (claude["complete"] and codex["total"]["complete"] and not any(errors.values())
+                and not unknown_agents and not other and not any(models["unknown"]))
+    solved = sum(g["solved_items"] for g in codex["task_cost_by_seat"])
+    mixed = sum(len(v) > 1 for v in agents.values())
+    line = (f"MODEL-MIX 7d main-turns={main} subagent-calls={len(agents)} "
+            f"codex-attempts={codex['total']['attempts']} solved-tasks={solved}(starts-in-window) | "
+            + "claude-tokens " + " ".join(f"{p}={sums[p]}" for p in PATHS)
+            + f" coverage={covered}/{total} unknown-subagent-calls={unknown_agents} other-turns={other} | "
+            + "models(main/sub/attempts) "
+            + " ".join(f"{m}={'/'.join(map(str, v))}" for m, v in models.items() if any(v) or m in shown)
+            + f" | mixed-subagents={mixed} unseated-Opus={unseated_opus} "
+            + ("attribution=complete" if complete else "attribution=incomplete"))
+    lines = [line]
+    if full:
+        lines.append("  Tokens are observed usage, not quota shares; mixed agents count once per used model.")
+        for path, values in tokens.items():
+            lines.append("  " + path + " " + " ".join(f"{k}={v}" for k, v in values.items()))
+        for label, groups in (("claude", claude["by_model"]), ("codex", codex["by_model"])):
+            for group in groups:
+                values = {k: group[k] for k in FIELDS} if label == "claude" else group["tokens"]
+                lines.append("  " + label + " " + B._safe(group["model"]) + " "
+                             + " ".join(f"{k}={v}" for k, v in values.items()))
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("projects", "ledger", "dispatch", "now"):
+        parser.add_argument("--" + option)
+    parser.add_argument("--full", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        print(model_mix(**vars(args)))
+        return 0
+    except (B.BudgetError, OSError, ValueError) as exc:
+        print("model-mix: " + str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

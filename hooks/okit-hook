@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Dispatch logs, completion notices and compaction context. Always warn, never block."""
+import contextlib
+import functools
+import glob
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
+CONTEXT_KEYS = ("input", "cache_w_5m", "cache_w_1h", "cache_r")
+PRICES = (("input", "input"), ("out", "output"), ("cache_w_5m", "cache_write_5m"),
+          ("cache_w_1h", "cache_write_1h"), ("cache_r", "cache_read"))
+ROW_MAX, DESC_MAX, SHOWN = 4000, 80, 5
+FLEET_LAUNCH = r"(?m)^codex-fleet: launch ([A-Za-z0-9][A-Za-z0-9._-]*) (\S+)$"
+GIT_COMMIT = r"\bgit(\s+-[Cc]\s+\S+|\s+-\S+)*\s+commit\b"
+
+@functools.lru_cache(maxsize=1)
+def budget():
+    loader = importlib.machinery.SourceFileLoader("okit_hook_budget", os.path.join(BIN, "agent-budget"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+def state(*parts):
+    return os.path.join(budget()._load_fleet_module().state_dir(), *parts)
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+def _log(inp, kind="dispatch", suffix=".jsonl"):
+    return state(kind, re.sub(r"[^A-Za-z0-9_.-]", "_", str(inp.get("session_id") or "unknown")) + suffix)
+
+def _text(value, limit=DESC_MAX):
+    return value[:limit] if isinstance(value, str) and value else None
+
+def append(inp, row):
+    row = {"t": _now(), **{k: v for k, v in row.items() if v not in (None, [])}}
+    data = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) <= ROW_MAX:
+        os.makedirs(state("dispatch"), exist_ok=True)
+        fd = os.open(_log(inp), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+
+def on_agent(inp, response, call):
+    event = {"async_launched": "launch", "completed": "done"}.get(response.get("status"))
+    if event is None or not isinstance(response.get("agentId"), str):
+        return None
+    append(inp, {"event": event, "kind": "agent", "id": response["agentId"],
+                  "agent_type": call.get("subagent_type"),
+                  "model": response.get("resolvedModel"), "output_file": response.get("outputFile"),
+                  "description": _text(call.get("description") or response.get("description"))})
+
+def on_workflow(inp, response, call):
+    task, scratch = response.get("taskId"), inp.get("scratchpad_dir")
+    output = os.path.join(os.path.dirname(scratch), "tasks", task + ".output") \
+        if isinstance(task, str) and isinstance(scratch, str) else None
+    if isinstance(response.get("runId"), str):
+        append(inp, {"event": "launch", "kind": "workflow", "id": response["runId"], "task_id": task,
+                     "workflow_name": response.get("workflowName"), "output_file": output,
+                     "transcript": response.get("transcriptDir")})
+
+def on_stop(inp):
+    if not inp.get("agent_type") or not isinstance(inp.get("agent_id"), str):
+        return None
+    path = inp.get("agent_transcript_path") if isinstance(inp.get("agent_transcript_path"), str) else ""
+    run = re.search(r"subagents/workflows/(wf_[^/]+)/", path)
+    effort = inp.get("effort")
+    effort = effort.get("level") if isinstance(effort, dict) else effort
+    row = {"event": "done", "kind": "agent", "id": inp["agent_id"], "agent_type": inp["agent_type"],
+           "effort": effort if isinstance(effort, str) else None, "run_id": run.group(1) if run else None,
+           "transcript": path or None}
+    with contextlib.suppress(Exception):
+        row["model"] = session_numbers(path, budget().load_budget_table())["model"]
+    append(inp, row)
+
+def fleet_row(command, inp, response):
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    tokens = list(lexer)
+    at = next((i for i, t in enumerate(tokens) if os.path.basename(t) == "codex-fleet"), None)
+    if at is None:
+        return None
+    ends = [i for i, t in enumerate(tokens) if i > at and t and all(c in "();<>|&" for c in t)]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            parser = budget()._load_fleet_module().build_parser()
+            cli, _ = parser.parse_known_args(tokens[at + 1:ends[0] if ends else None])
+    except SystemExit:
+        return None
+    if cli.dry_run or cli.status or cli.collect or not (cli.name or cli.resume or cli.prompt is not None):
+        return None
+
+    printed = re.search(FLEET_LAUNCH, "\n".join(response.get(k, "") for k in ("stderr", "stdout")))
+    output = response.get("outputFile") or response.get("output_file")
+    if not output and response.get("backgroundTaskId") and inp.get("scratchpad_dir"):
+        output = os.path.join(os.path.dirname(inp["scratchpad_dir"]), "tasks",
+                              response["backgroundTaskId"] + ".output")
+    if not printed and (not output or response.get("exitCode") or response.get("exit_code")):
+        return None
+    name = printed[1] if printed else cli.name or cli.resume or "single-*"
+    root = os.path.expanduser(next((t.split("=", 1)[1] for t in reversed(tokens[:at])
+                                    if t.startswith("OKIT_STATE_DIR=")), state()))
+    if not os.path.isabs(root):
+        if "cd" in tokens[:at] or not isinstance(cwd := inp.get("cwd"), str):
+            return None
+        root = os.path.join(cwd, root)
+
+    return {"event": "launch", "kind": "fleet", "id": name if printed or cli.name or cli.resume else output,
+            "t": printed[2] if printed else _now(),
+            "output_file": output,
+            "fleet": {"name": name, "state_path": os.path.join(root, "fleets", name)}}
+def committed(inp):
+    took = inp.get("duration_ms")
+    took = took / 1000 if isinstance(took, (int, float)) and not isinstance(took, bool) else 0
+    try:
+        out = subprocess.run(["git", "-C", inp.get("cwd"), "log", "-g", "-1", "--format=%ct %H %gs"],
+                             capture_output=True, text=True, timeout=3)
+        stamp, head, moved = out.stdout.split(" ", 2)
+        if int(stamp) < time.time() - took - 5 or not moved.startswith("commit"):
+            return False
+        os.makedirs(state("breakpoint"), exist_ok=True)
+        os.close(os.open(_log(inp, "breakpoint", "-" + head), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        return True
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+
+def session_numbers(path, table):
+    b, errors, calls = budget(), {"invalid_usage_values": 0}, {}
+    with open(path, encoding="utf-8") as handle:
+        for order, line in enumerate(handle):
+            try:
+                record = b._claude_record(json.loads(line), path, order, errors)
+            except ValueError:
+                continue
+            if record is not None:
+                calls.setdefault(b._claude_identity_key(record, order), []).append(record)
+    merged = [b._merge_claude(records) for records in calls.values()]
+    last = max(merged, key=lambda c: min(r["order"] for r in c["records"]))
+    context = sum(last["normalized"][k] for k in CONTEXT_KEYS)
+    point = b._claude_point(table, last["model"])
+    rate = b.rate_at(table, "claude", last["model"], min(last["times"])) if last["times"] else None
+    return {"api_calls": len(merged), "context_tokens": context, "model": last["model"],
+            "compaction_point": point, "headroom": point - context if point is not None else None,
+            "usd": sum(last["normalized"][f] * rate["rate"][p] for f, p in PRICES) / 1e6 if rate else None}
+
+def fold(inp):
+    items = {}
+    with contextlib.suppress(OSError, UnicodeError), open(_log(inp), encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                row = json.loads(line)
+                ident = (row["id"], row["fleet"]["state_path"]) if row["kind"] == "fleet" else row["id"]
+                entry = items.setdefault((row["kind"], ident), {"events": []})
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            entry["events"].append(row.get("event"))
+            entry.update({k: v for k, v in row.items() if v is not None and k != "event"})
+    return items
+
+def _workflow_state(entry):
+    try:
+        with open(entry["output_file"], encoding="utf-8") as handle:
+            return "done" if "result" in json.load(handle) else "running"
+    except (OSError, KeyError, TypeError, ValueError):
+        return "state unknown"
+
+def fleet_receipts(inp):
+    for entry in (e for e in fold(inp).values() if e["kind"] == "fleet"):
+        name, base, after = entry["fleet"]["name"], entry["fleet"]["state_path"], entry["t"]
+        with contextlib.suppress(OSError, KeyError, TypeError), \
+                open(entry["output_file"], encoding="utf-8") as handle:
+            if printed := re.search(FLEET_LAUNCH, handle.read()):
+                name = printed[1]
+                base, after = os.path.join(os.path.dirname(base), name), printed[2]
+        valid_name = budget()._load_fleet_module().ITEM_ID_RE.fullmatch(name)
+        paths = glob.glob(os.path.join(glob.escape(base), "receipts", "*.json")) if valid_name else []
+        receipts = []
+        for path in paths:
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, budget().BudgetError):
+                with open(path, encoding="utf-8") as handle:
+                    receipt = json.load(handle)
+
+                result = os.path.join(base, "collected." + receipt["run_id"] + ".json")
+                if (receipt["outcome"] in ("solved", "failed", "partial", "timed_out",
+                                           "cancelled", "prelaunch_failed") and
+                        re.fullmatch(r"[0-9a-f]{32}", receipt["run_id"]) and
+                        budget()._parse_dt(receipt["launched_at"]) >= budget()._parse_dt(after) and
+                        receipt.get("ended_at")):
+                    receipt["collect"] = shlex.join(["env", "OKIT_STATE_DIR=" + os.path.dirname(
+                        os.path.dirname(base)), os.path.join(BIN, "codex-fleet"), "--name",
+                        name, "--collect", result])
+                    receipts.append(receipt)
+        yield {"name": name, "state_path": base}, receipts
+def completed_fleets(inp):
+    lines, markers = [], []
+    for fleet, receipts in fleet_receipts(inp):
+        for receipt in receipts:
+            marker = _log(inp, "notified", "-" + receipt["run_id"])
+            if not receipt.get("picked_up_at") and not os.path.exists(marker):
+                lines.append("okit: fleet %s ended (%s), uncollected; collect with %s" % (
+                    fleet["name"], receipt["outcome"], receipt["collect"]))
+                markers.append(marker)
+    return lines, markers
+def in_flight(inp):
+    live = {"agents": [], "workflows": [], "fleets": []}
+    for (kind, ident), row in sorted(fold(inp).items(), key=lambda kv: str(kv[1].get("t"))):
+        if kind == "agent" and "launch" in row["events"] and "done" not in row["events"]:
+            live["agents"].append({k: row.get(k) for k in ("id", "agent_type", "description", "output_file")})
+        elif kind == "workflow" and (progress := _workflow_state(row)) != "done":
+            live["workflows"].append({"run_id": ident, "task_id": row.get("task_id"),
+                                       "name": row.get("workflow_name"), "state": progress,
+                                       "output_file": row.get("output_file")})
+    live["fleets"] = [fleet for fleet, receipts in fleet_receipts(inp) if not receipts]
+    return live
+
+def breakpoint_line(inp):
+    parts = ["session numbers unknown"]
+    with contextlib.suppress(Exception):
+        n = session_numbers(inp["transcript_path"], budget().load_budget_table())
+        point = "%s has no tabled compaction point (headroom unknown)" % n["model"]
+        if n["compaction_point"] is not None:
+            point = "%s compaction point %dk (headroom %dk)" % (n["model"], n["compaction_point"] // 1000,
+                                                              n["headroom"] // 1000)
+        cost = "$%.2f" % n["usd"] if n["usd"] is not None else "unknown"
+        parts = ["%d calls" % n["api_calls"], "context %dk" % (n["context_tokens"] // 1000), point,
+                 "last call " + cost]
+    window = _text(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), 20)
+    parts += ["CLAUDE_CODE_AUTO_COMPACT_WINDOW=%s is set (not used)" % window] if window else []
+    found = in_flight(inp)
+    labels = ["agent %s (%s)" % (a["id"], a.get("agent_type") or "unknown type") for a in found["agents"]]
+    labels += ["workflow %s %s (%s)" % (w["name"], w["run_id"], w["state"]) for w in found["workflows"]]
+    shown = ", ".join(labels[:SHOWN]) + (" +%d more" % (len(labels) - SHOWN) if len(labels) > SHOWN else "")
+    shown = ", ".join(([shown] if shown else []) + ["fleet %s (running-or-unknown): %s" %
+                       (f["name"], f["state_path"]) for f in found["fleets"]])
+    return "okit breakpoint: %s; in flight: %s" % (", ".join(parts), shown or "none")
+
+def on_bash(inp, response, call):
+    command = call.get("command")
+    if inp.get("agent_id") or inp.get("agent_type") or not isinstance(command, str):
+        return None
+    with contextlib.suppress(ValueError):
+        if row := fleet_row(command, inp, response):
+            append(inp, row)
+    return breakpoint_line(inp) if re.search(GIT_COMMIT, command) and committed(inp) else None
+
+def on_post_tool(inp):
+    name, response, call = inp.get("tool_name"), inp.get("tool_response"), inp.get("tool_input")
+    call = call if isinstance(call, dict) else {}
+    handler = {"Agent": on_agent, "Workflow": on_workflow, "Bash": on_bash}.get(name)
+    return handler(inp, response, call) if handler and isinstance(response, dict) else None
+
+def on_pre_compact(inp):
+    snapshot = dict(in_flight(inp), session_id=inp.get("session_id"), trigger=inp.get("trigger"), t=_now())
+    os.makedirs(state("compaction"), exist_ok=True)
+    path = _log(inp, "compaction", ".json")
+    with open(path + ".tmp", "w", encoding="utf-8") as handle:
+        json.dump(snapshot, handle)
+    os.replace(path + ".tmp", path)
+
+def on_session_start(inp):
+    if inp.get("source") != "compact":
+        return None
+    path = _log(inp, "compaction", ".json")
+    found = {}
+    with contextlib.suppress(OSError, ValueError), open(path, encoding="utf-8") as handle:
+        found = json.load(handle)
+        os.remove(path)
+    lines = ["- agent %s type %s: %s; output %s" % (a["id"], a.get("agent_type"), a.get("description"),
+             a.get("output_file")) for a in found.get("agents", [])]
+    lines += ["- workflow %s run %s task %s (%s): read %s key result" % (w.get("name"), w["run_id"],
+              w.get("task_id"), w.get("state"), w.get("output_file") or "its task output")
+              for w in found.get("workflows", [])]
+    lines += ["- fleet %s (running-or-unknown): %s" % (f["name"], f["state_path"])
+              for f in in_flight(inp)["fleets"]]
+    return "okit: dispatches in flight before compaction:\n" + "\n".join(lines) if lines else None
+
+def main():
+    try:
+        signal.signal(signal.SIGALRM, signal.default_int_handler)
+        signal.alarm(8)
+        inp = json.load(sys.stdin)
+        event = inp.get("hook_event_name")
+        if event in ("PreCompact", "SessionStart"):
+            signal.alarm(12)
+        handler = {"PostToolUse": on_post_tool, "SubagentStop": on_stop, "PreCompact": on_pre_compact,
+                   "SessionStart": on_session_start}.get(event)
+        text, markers = None, []
+        with contextlib.suppress(Exception):
+            text = handler(inp) if handler else None
+        if event in ("PostToolUse", "SessionStart") and not (inp.get("agent_id") or inp.get("agent_type")):
+            with contextlib.suppress(Exception):
+                notices, markers = completed_fleets(inp)
+                text = "\n".join(([text] if text else []) + notices) or None
+        if isinstance(text, str) and event in ("PostToolUse", "SessionStart"):
+            out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+            sys.stdout.write(json.dumps(out))
+            sys.stdout.flush()
+            for marker in markers:
+                with contextlib.suppress(OSError):
+                    os.makedirs(os.path.dirname(marker), exist_ok=True)
+                    os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except BaseException:
+        pass
+    signal.alarm(0)
+    sys.exit(0)
+
+if __name__ == "__main__":
+    main()

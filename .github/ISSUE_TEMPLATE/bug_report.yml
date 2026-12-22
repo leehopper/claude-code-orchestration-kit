@@ -1,0 +1,24 @@
+name: Bug report
+description: Report something that does not work as described.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the command and its output. Remove tokens, account details and private source.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: Plugin, Claude Code, Codex, Python and operating system
+    validations:
+      required: true

@@ -1,0 +1,16 @@
+{
+  "description": "orchestration-kit: dispatch log, breakpoint line, compaction snapshot; never blocks",
+  "hooks": {
+    "PostToolUse": [{"matcher": "^(Agent|Workflow|Bash)$", "hooks": [
+      {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/okit-hook\"", "timeout": 10}]},
+      {"matcher": "^(Edit|Write|MultiEdit)$", "hooks": [
+        {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/premium-reminder\"",
+         "timeout": 10}]}],
+    "SubagentStop": [{"hooks": [
+      {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/okit-hook\"", "timeout": 10}]}],
+    "PreCompact": [{"hooks": [
+      {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/okit-hook\"", "timeout": 15}]}],
+    "SessionStart": [{"matcher": "compact", "hooks": [
+      {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/okit-hook\"", "timeout": 15}]}]
+  }
+}

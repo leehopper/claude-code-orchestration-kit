@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Remind the parent that a premium design pass may fit; never gate an edit."""
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import sys
+
+PLAN_DIRS = {"design", "plan", "plans", "planning", "spec", "specs"}
+
+
+def main():
+    inp = json.load(sys.stdin)
+    if inp.get("agent_id") or inp.get("agent_type"):
+        return
+    path = inp["tool_input"]["file_path"]
+    if not isinstance(path, str) or not path:
+        return
+    real = os.path.realpath(path)
+    public = False
+    repo = os.path.dirname(real)
+    while repo != os.path.dirname(repo) and not os.path.exists(os.path.join(repo, ".git")):
+        repo = os.path.dirname(repo)
+    try:
+        if os.path.exists(os.path.join(repo, ".git")):
+            with open(os.path.join(repo, ".premium-paths"), encoding="utf-8") as handle:
+                public = any(fnmatch.fnmatch(os.path.relpath(real, repo), pattern)
+                             for line in handle if (pattern := line.strip()) and not pattern.startswith("#"))
+    except (OSError, UnicodeError):
+        pass
+    # Plans live in many places (docs/design, docs/plans, docs/superpowers/specs);
+    # their proof, evidence and build folders are not plans.
+    folders = [part.lower() for part in os.path.dirname(os.path.abspath(path)).split(os.sep)]
+    planned = any(part in PLAN_DIRS for part in folders)
+    if not public and any(re.search(r"(proofs?|evidence|build)$", part) for part in folders):
+        return
+    if not public and os.path.basename(path) not in ("DECISION.md", "PLAN.md"):
+        if not (planned and path.endswith(".md")):
+            return
+    session = inp["session_id"]
+    if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", session):
+        return
+    root = os.environ.get("OKIT_STATE_DIR") or os.path.expanduser("~/.claude/orchestration-state")
+    # One notice per folder per session: a plan folder often holds many files.
+    digest = hashlib.sha256(os.path.dirname(real).encode()).hexdigest()[:16]
+    directory = os.path.join(root, "state", "notified")
+    marker = os.path.join(directory, "premium-%s-%s" % (session, digest))
+    if os.path.exists(marker):
+        return
+    os.makedirs(directory, exist_ok=True)
+    message = (
+        "okit: premium check: %s (and its folder) may meet a premium trigger "
+        "(irreversible change, public interface, "
+        "a design later slices depend on, routing or pricing, a multi-session plan). If it does, "
+        "a clean Fable or Astra pass may earn its cost; it needs no one's yes. If not, carry on." % path
+    )
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": message}}),
+          flush=True)
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass

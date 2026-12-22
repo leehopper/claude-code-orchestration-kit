@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Install the kit from the clone this script sits in. You run it; an agent should not.
+
+  bootstrap [--dry-run]
+
+Checks change nothing: tool versions, the auth policy (docs/auth-policy.md), a clean tree,
+plugin validation, the CLAUDE.md marker pair, the registered plugin and the routing tests. Then it
+installs or updates the plugin through the claude CLI (printing settings.json's SHA-256 before and
+after), writes the routing block between the markers and prints the permissions patch.
+Exit 0 when done, 2 when a check fails, 3 when the auth policy refuses.
+"""
+import argparse
+import base64
+import difflib
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BLOCK_FILE = os.path.join(ROOT, "routing-block.md")
+ROUTING_BEGIN = "<!-- orchestration-kit:routing:begin -->"
+ROUTING_END = "<!-- orchestration-kit:routing:end -->"
+MARKETPLACE = "orchestration-kit"
+PLUGIN_ID = "orchestration-kit@" + MARKETPLACE
+CLAUDE_MIN = (2, 1, 354)
+CODEX_MIN = (0, 155, 0)
+CODEX_BUILTIN = (None, "openai", "oss", "ollama", "lmstudio")  # local providers never carry the login
+KIT_COMMANDS = ("codex-fleet", "gauntlet-review", "reconcile", "agent-budget", "seat",
+                "model-mix", "claude-pace", "kind")
+ROOT_WARNING = "CLAUDE.md at the plugin root is not loaded"
+PROGRAMS = ("claude", "codex", "git", "plutil")
+ANTHROPIC_API = "https://api.anthropic.com"
+POLICY = ("bootstrap: refused by the kit's auth policy (docs/auth-policy.md). The kit "
+          "launches only the vendors' own unmodified CLIs (claude, codex) on this machine under "
+          "your own login, and never through a proxy or router "
+          "while that login is a subscription (Claude Pro/Max, ChatGPT). Found: %s. This is our policy, "
+          "not a statement of the vendors' terms; the vendors' own wording, read 2026-09-29, is in "
+          "docs/auth-policy.md.")
+NOT_WRITTEN = ("%s: the block was not written (%s). The plugin step already ran, so the plugin is "
+               "installed; fix the cause and re-run bootstrap to write the block.")
+HOOK_NOTICE = ("notice: once installed, okit-hook runs in every session in every repo, "
+               "and logs its Agent, Workflow and Bash calls on this machine only, under "
+               "~/.claude/orchestration-state/; with the patch applied, codex-fleet and "
+               "gauntlet-review no longer prompt before Codex spend or a headless claude -p.")
+
+
+class Stop(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _load(path, name):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+
+
+def codex_account():
+    return _load(os.path.join(ROOT, "bin", "agent-budget"), "bootstrap_budget").codex_account()
+
+
+def _run(argv):
+    """Run one allowed program; None when it is not installed. The only subprocess call."""
+    if argv[0] not in PROGRAMS and argv[0] != sys.executable:
+        raise Stop(2, "bootstrap runs only %s, not %s" % (", ".join(PROGRAMS), argv[0]))
+    env = dict(os.environ, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1")
+    try:
+        return subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
+    except FileNotFoundError:
+        return None
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Stop(2, "%s could not run: %s" % (" ".join(argv), error))
+
+
+def _json_run(argv):
+    result = _run(argv)
+    if result is None or result.returncode != 0:
+        raise Stop(2, "%s failed: %s" % (" ".join(argv), _output(result)))
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise Stop(2, "%s printed no JSON: %s" % (" ".join(argv), result.stdout.strip()[-400:]))
+
+
+def _output(result):
+    if result is None:
+        return "not installed"
+    return (result.stdout + result.stderr).strip()[-800:] or "exit %d" % result.returncode
+
+
+def config_dir():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+
+
+def _managed(*parts):
+    """A managed-policy path; OKIT_MANAGED_ROOT stands in for / in the tests."""
+    return os.path.join(os.environ.get("OKIT_MANAGED_ROOT") or "/", *parts)
+
+
+def _read(path, parse=json.loads):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = parse(handle.read())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        raise Stop(2, "cannot read %s: %s" % (path, error))
+    return data if isinstance(data, dict) else {}
+
+
+def _sha(path):
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except FileNotFoundError:
+        return "absent"
+
+
+def _manifest_version():
+    return _read(os.path.join(ROOT, ".claude-plugin", "plugin.json")).get("version")
+
+
+def _version(argv, pattern, floor, name):
+    result = _run(argv)
+    match = re.search(pattern, result.stdout) if result is not None and result.returncode == 0 else None
+    if match is None:
+        raise Stop(2, "%s is missing or printed no version: %s" % (name, _output(result)))
+    found = tuple(int(part) for part in match.groups())
+    if found < floor:
+        raise Stop(2, "%s %s is below %s" % (name, ".".join(map(str, found)), ".".join(map(str, floor))))
+    return ".".join(map(str, found))
+
+
+def check_tools():
+    if sys.version_info < (3, 11):
+        raise Stop(2, "Python 3.11 or later is needed (tomllib)")
+    claude = _version(["claude", "--version"], r"(\d+)\.(\d+)\.(\d+) \(Claude Code\)", CLAUDE_MIN,
+                      "Claude Code")
+    codex = _version(["codex", "--version"], r"codex-cli (\d+)\.(\d+)\.(\d+)", CODEX_MIN, "codex")
+    print("tools: python %d.%d, claude %s, codex %s" % (sys.version_info[:2] + (claude, codex)))
+
+
+def _host(value):
+    """The host of a URL, never its path, query or credentials."""
+    match = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@]*@)?([^/:?#]+)", str(value))
+    return match.group(1) if match else "?"
+
+
+def _merge(base, layer):
+    """Merge layer into base, table by table; the later layer wins a key."""
+    for key, value in layer.items():
+        both = isinstance(value, dict) and isinstance(base.get(key), dict)
+        base[key] = _merge(dict(base[key]), value) if both else value
+    return base
+
+
+def _profiles(domain):
+    """[(path, dict)]: the MDM profile for domain, per-user then global, converted locally."""
+    where = _managed("Library", "Managed Preferences")
+    paths = [os.path.join(where, pwd.getpwuid(os.getuid()).pw_name, domain + ".plist"),
+             os.path.join(where, domain + ".plist")]
+    return [(path, _json_run(["plutil", "-convert", "json", "-o", "-", path]))
+            for path in paths if os.path.exists(path)]
+
+
+def claude_managed():
+    """[(label, settings)]: managed-settings.json merged with managed-settings.d/*.json in sorted
+    order, then each MDM profile for com.anthropic.claudecode."""
+    base = _managed("Library", "Application Support", "ClaudeCode")
+    drop = os.path.join(base, "managed-settings.d")
+    names = sorted(name for name in (os.listdir(drop) if os.path.isdir(drop) else [])
+                   if name.endswith(".json") and not name.startswith("."))
+    merged = _read(os.path.join(base, "managed-settings.json"))
+    for name in names:
+        _merge(merged, _read(os.path.join(drop, name)))
+    return [("managed-settings", merged)] + _profiles("com.anthropic.claudecode")
+
+
+def claude_route():
+    """(found, warnings): a base URL with no gateway credential rides the subscription login."""
+    tables = [("settings.json", _read(os.path.join(config_dir(), "settings.json")))] + claude_managed()
+    sources = [("environment", os.environ)] + [(label + " env", table["env"]) for label, table in tables
+                                               if isinstance(table.get("env"), dict)]
+    credential = any(table.get("apiKeyHelper") for _, table in tables)
+    credential = credential or any(source.get(key) for _, source in sources
+                                   for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"))
+    for label, source in sources:
+        base = source.get("ANTHROPIC_BASE_URL")
+        if base and str(base).rstrip("/") != ANTHROPIC_API:
+            found = "%s: ANTHROPIC_BASE_URL -> %s" % (label, _host(base))
+            if not credential:
+                return found, []
+            return None, ["warning: %s with a gateway credential bills the API, not the "
+                          "subscription, so the kit's subscription pricing does not apply" % found]
+    return None, []
+
+
+def _codex_routes(config):
+    providers = config.get("model_providers") if isinstance(config.get("model_providers"), dict) else {}
+    found = []
+    profiles = config.get("profiles") if isinstance(config.get("profiles"), dict) else {}
+    tables = [("", config)] + [("profiles.%s." % name, value) for name, value in profiles.items()
+                               if isinstance(value, dict)]
+    for prefix, table in tables:
+        for key in ("openai_base_url", "chatgpt_base_url"):
+            if table.get(key):
+                found.append("Codex config: %s%s -> %s" % (prefix, key, _host(table[key])))
+        name = table.get("model_provider")
+        if name not in CODEX_BUILTIN:
+            provider = providers.get(name) if isinstance(name, str) else None
+            url = provider.get("base_url") if isinstance(provider, dict) else None
+            found.append("Codex config: %smodel_provider -> %s, base_url -> %s"
+                         % (prefix, name, _host(url) if url else "unset"))
+    if os.environ.get("OPENAI_BASE_URL"):
+        found.append("environment: OPENAI_BASE_URL -> %s" % _host(os.environ["OPENAI_BASE_URL"]))
+    return found
+
+
+def _codex_mode():
+    mode = (codex_account().get("auth_mode") or "").lower().replace("_", "").replace("-", "")
+    if mode in ("chatgpt", "apikey"):
+        return mode
+    result = _run(["codex", "login", "status"])
+    text = _output(result) if result is not None and result.returncode == 0 else ""
+    if "ChatGPT" in text:
+        return "chatgpt"
+    return "apikey" if "API key" in text else None
+
+
+def codex_config():
+    """Codex's layers merged low to high: /etc/codex/config.toml, $CODEX_HOME/config.toml, the legacy
+    /etc/codex/managed_config.toml, then each MDM profile's config_toml_base64. requirements.toml
+    only constrains allowed values and sets no base URL or provider, so it is not read."""
+    import tomllib
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    config = {}
+    for path in (_managed("etc", "codex", "config.toml"), os.path.join(home, "config.toml"),
+                 _managed("etc", "codex", "managed_config.toml")):
+        _merge(config, _read(path, tomllib.loads))
+    for path, profile in _profiles("com.openai.codex"):
+        encoded = profile.get("config_toml_base64", "")
+        try:
+            _merge(config, tomllib.loads(base64.b64decode(encoded, validate=True).decode()))
+        except (TypeError, ValueError) as error:
+            raise Stop(2, "cannot read config_toml_base64 in %s: %s" % (path, error))
+    return config
+
+
+def codex_route():
+    """(found, warnings): any Codex base-URL or provider override while the login is ChatGPT."""
+    found = _codex_routes(codex_config())
+    notes = ["notice: %s is set; a forward proxy is allowed" % key
+             for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy") if os.environ.get(key)]
+    if not found:
+        return None, notes
+    mode = _codex_mode()
+    if mode == "apikey":
+        return None, notes + ["warning: %s with an API-key login bills the API" % "; ".join(found)]
+    if mode is None:
+        found.append("the Codex login mode is unknown")
+    return "; ".join(found), notes
+
+
+def check_policy():
+    for route in (claude_route, codex_route):
+        found, messages = route()
+        for message in messages:
+            print(message)
+        if found:
+            raise Stop(3, POLICY % found)
+
+
+def check_repo():
+    status = _run(["git", "-C", ROOT, "status", "--porcelain"])
+    if status is None or status.returncode != 0:
+        raise Stop(2, "git status failed in %s: %s" % (ROOT, _output(status)))
+    if status.stdout.strip():
+        raise Stop(2, "commit or stash first: the installed plugin must equal a commit\n" + status.stdout)
+    head = _run(["git", "-C", ROOT, "rev-parse", "HEAD"])
+    print("kit: %s at %s, plugin %s" % (ROOT, head.stdout.strip()[:12], _manifest_version()))
+
+
+def check_validate():
+    for name in ("marketplace.json", "plugin.json"):
+        result = _run(["claude", "plugin", "validate", "--strict", "--json",
+                       os.path.join(ROOT, ".claude-plugin", name)])
+        try:
+            report = json.loads(result.stdout) if result is not None else None
+        except ValueError:
+            report = None
+        if result is not None and result.returncode == 0 and report is not None:
+            continue
+        parts = [report.get("manifest", {})] + report.get("contents", []) if report else []
+        errors = [error for part in parts for error in part.get("errors", [])]
+        warnings = [warning for part in parts for warning in part.get("warnings", [])]
+        root_only = (len(warnings) == 1 and warnings[0].get("path") == "root"
+                     and str(warnings[0].get("message", "")).startswith(ROOT_WARNING))
+        if result is None or result.returncode != 1 or errors or not root_only:
+            raise Stop(2, "claude plugin validate --strict failed on %s:\n%s" % (name, _output(result)))
+
+
+def _marker_stop(path, why):
+    return Stop(2, "%s: %s. %s needs the marker pair; add these two lines where the routing block "
+                   "belongs, then re-run:\n%s\n%s" % (path, why, path, ROUTING_BEGIN, ROUTING_END))
+
+
+def read_block(path):
+    """(data, start, end): the file's bytes and the region from BEGIN's line through END's newline."""
+    begin, end = ROUTING_BEGIN.encode(), ROUTING_END.encode()
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+            links = os.fstat(handle.fileno()).st_nlink
+    except FileNotFoundError:
+        raise _marker_stop(path, "no such file")
+    if links > 1:
+        raise Stop(2, "%s has %d hard links; the atomic replace would split them, so make it one file"
+                   % (path, links))
+    if b"\r" in data:
+        raise Stop(2, "%s has carriage returns; save it with LF line ends and re-run" % path)
+    offsets, fence, offset = {begin: [], end: []}, False, 0
+    for line in data.split(b"\n"):
+        if line.lstrip().startswith((b"```", b"~~~")):
+            fence = not fence
+        for marker in (begin, end):
+            if marker in line:
+                if line != marker or fence:
+                    raise _marker_stop(path, "a marker is not alone on its line, or sits in a code fence")
+                offsets[marker].append(offset)
+        offset += len(line) + 1
+    if len(offsets[begin]) != 1 or len(offsets[end]) != 1 or offsets[begin][0] > offsets[end][0]:
+        raise _marker_stop(path, "each marker must appear once, begin before end")
+    start, stop = offsets[begin][0], min(offsets[end][0] + len(end) + 1, len(data))
+    return data, start, stop
+
+
+def short_root():
+    """The clone's path, under ~ when it is in the home directory."""
+    home = os.path.expanduser("~").rstrip("/") + "/"
+    return "~/" + ROOT[len(home):] if ROOT.startswith(home) else ROOT
+
+
+def render_block():
+    with open(BLOCK_FILE, encoding="utf-8") as handle:
+        text = handle.read().rstrip("\n").replace("{{KIT}}", short_root())
+    block = "%s\n\n%s\n%s\n" % (ROUTING_BEGIN, text, ROUTING_END)
+    if block.count(ROUTING_BEGIN) != 1 or block.count(ROUTING_END) != 1:
+        raise Stop(2, "the rendered block holds a marker twice; check routing-block.md")
+    return block.encode()
+
+
+def _entry(rows, key, value):
+    return next((row for row in rows if isinstance(row, dict) and row.get(key) == value), None)
+
+
+def check_registered():
+    """(marketplace row, plugin row): refuse a marketplace elsewhere or a disabled plugin."""
+    market = _entry(_json_run(["claude", "plugin", "marketplace", "list", "--json"]), "name", MARKETPLACE)
+    location = market and (market.get("installLocation") or market.get("path"))
+    if market and not location:
+        raise Stop(2, "marketplace %s is registered but its row names no installLocation or path, so "
+                      "bootstrap cannot tell where it points: %s" % (MARKETPLACE, json.dumps(market)))
+    if market and os.path.realpath(str(location)) != os.path.realpath(ROOT):
+        raise Stop(2, "marketplace %s points at %s, not %s; remove it first:\n  claude plugin "
+                      "marketplace remove %s" % (MARKETPLACE, location, ROOT, MARKETPLACE))
+    plugin = _entry(_json_run(["claude", "plugin", "list", "--json"]), "id", PLUGIN_ID)
+    if plugin and plugin.get("enabled") is not True:
+        raise Stop(2, "%s is installed but disabled; enable it, then re-run:\n  claude plugin enable %s"
+                   % (PLUGIN_ID, PLUGIN_ID))
+    return market, plugin
+
+
+def run_routing_tests():
+    for pattern in ("test_seat*.py", "test_kind.py"):
+        result = _run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", pattern])
+        if result is None or result.returncode != 0:
+            raise Stop(2, "the routing tests failed; nothing was changed:\n" + _output(result))
+        print("routing tests: " + (re.findall(r"Ran \d+ tests?", result.stderr) or ["ok"])[-1])
+
+
+def install(market, plugin, dry_run):
+    settings = os.path.join(config_dir(), "settings.json")
+    version = _manifest_version()
+    steps = []
+    if market is None:
+        steps.append(["claude", "plugin", "marketplace", "add", ROOT])
+    if plugin is None:
+        steps.append(["claude", "plugin", "install", PLUGIN_ID, "--scope", "user", "--json"])
+    elif plugin.get("version") != version:
+        steps.append(["claude", "plugin", "update", PLUGIN_ID])
+    if dry_run:
+        print("\n".join("would run: " + " ".join(step) for step in steps) or "plugin: up to date")
+        return
+    before = _sha(settings)
+    for step in steps:
+        result = _run(step)
+        if result is None or result.returncode != 0:
+            raise Stop(2, "%s failed: %s" % (" ".join(step), _output(result)))
+    market, plugin = check_registered()
+    if market is None or plugin is None or plugin.get("version") != version:
+        raise Stop(2, "after install, %s is not recorded at version %s" % (PLUGIN_ID, version))
+    after = _sha(settings)
+    print("plugin: %s %s, loads in place from %s" % (PLUGIN_ID, version, ROOT))
+    print("settings.json SHA-256 before %s after %s%s" % (before, after, "" if before == after else
+          " (the claude CLI wrote enabledPlugins and extraKnownMarketplaces)"))
+
+
+def write_block(path, data, start, stop, block, dry_run):
+    new = data[:start] + block + data[stop:]
+    if new == data:
+        print("CLAUDE.md block: unchanged")
+        return
+    old = data[start:stop].decode(errors="replace")
+    diff = difflib.unified_diff(old.splitlines(), block.decode().splitlines(),
+                                path + " (block)", path + " (new block)", lineterm="")
+    print("\n".join(diff))
+    if dry_run:
+        print("CLAUDE.md block: would write")
+        return
+    with open(path, "rb") as handle:
+        if handle.read() != data:
+            raise Stop(2, "%s changed while bootstrap ran; re-run" % path)
+    # The replace carries the mode bits only; xattrs, ACLs and file flags are not preserved.
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    try:
+        handle = tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=".okit-", delete=False)
+    except OSError as error:
+        raise Stop(2, NOT_WRITTEN % (path, error))
+    try:
+        with handle:
+            handle.write(new)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(handle.name, mode)
+        os.replace(handle.name, path)
+    except BaseException as error:
+        os.unlink(handle.name)
+        if isinstance(error, OSError):
+            raise Stop(2, NOT_WRITTEN % (path, error))
+        raise
+    print("CLAUDE.md block: written")
+
+
+def permission_rules():
+    home = os.path.expanduser("~").rstrip("/") + "/"
+    rules = []
+    for command in KIT_COMMANDS:
+        path = os.path.join(ROOT, "bin", command)
+        forms = [path] + (["~/" + path[len(home):]] if path.startswith(home) else [])
+        rules += ["Bash(%s *)" % form for form in forms] + ["Bash(python3 %s *)" % form for form in forms]
+    return rules
+
+
+def print_patch():
+    permissions = _read(os.path.join(config_dir(), "settings.json")).get("permissions", {})
+    allow = permissions.get("allow", []) if isinstance(permissions, dict) else []
+    missing = [rule for rule in permission_rules() if rule not in allow]
+    if not missing:
+        print("settings.json patch: none needed")
+        return
+    print("settings.json patch (merge into permissions.allow; bootstrap does not apply it):")
+    print(json.dumps({"permissions": {"allow": missing}}, indent=2))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Install the kit from this clone.")
+    parser.add_argument("--dry-run", action="store_true", help="check, then print what would change")
+    args = parser.parse_args(argv)
+    try:
+        check_tools()
+        check_policy()
+        check_repo()
+        check_validate()
+        path = os.path.realpath(os.path.join(config_dir(), "CLAUDE.md"))
+        data, start, stop = read_block(path)
+        block = render_block()
+        market, plugin = check_registered()
+        run_routing_tests()
+        install(market, plugin, args.dry_run)
+        write_block(path, data, start, stop, block, args.dry_run)
+        print_patch()
+        print(HOOK_NOTICE)
+    except Stop as error:
+        print(error.message, file=sys.stderr)
+        return error.code
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

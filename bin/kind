@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Resolve task kinds and expose legacy estimation cohorts without rewriting history."""
+import argparse
+import json
+import os
+import runpy
+import sys
+from types import SimpleNamespace
+
+path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seat")
+seat = SimpleNamespace(**runpy.run_path(path))
+
+
+LEGACY_KIND_SEATS = {
+    "read": ("bulk_read", "recall", "recon_small", "recon_large", "diagnose"),
+    "review": ("review_lens", "refute_lens", "skeptic", "validator", "closure_lens", "red_team"),
+    "build": ("build_bounded", "fix_mechanical", "fix_mid"),
+    "deep_build": ("build_refactor", "fix_hard"),
+    "draft": ("draft_routine", "draft_structured", "records_draft"),
+    "judge": ("final_judge",),
+}
+LEGACY_SEAT_KINDS = {seat: kind for kind, seats in LEGACY_KIND_SEATS.items() for seat in seats}
+
+
+# Frozen profiles describe old ledger rows, independently of current routing defaults.
+LEGACY_PROFILES = {
+    "bulk_read": ("luna", "medium"),
+    "recall": ("luna", "xhigh"),
+    "recon_small": ("luna", "xhigh"),
+    "recon_large": ("sol", "high"),
+    "diagnose": ("sol", "high"),
+    "review_lens": ("luna", "xhigh"),
+    "refute_lens": ("luna", "xhigh"),
+    "skeptic": ("luna", "xhigh"),
+    "validator": ("luna", "xhigh"),
+    "closure_lens": ("sol", "xhigh"),
+    "red_team": ("sol", "xhigh"),
+    "build_bounded": ("sol", "high"),
+    "fix_mid": ("sol", "high"),
+    "fix_mechanical": ("luna", "xhigh"),
+    "build_refactor": ("sol", "xhigh"),
+    "fix_hard": ("sol", "xhigh"),
+    "draft_routine": ("luna", "xhigh"),
+    "records_draft": ("luna", "xhigh"),
+    "draft_structured": ("sol", "xhigh"),
+    "final_judge": ("sol", "xhigh"),
+}
+
+
+def estimation_cohort(kind):
+    """Legacy seat names only; callers retain subtype, model, effort and chain filters."""
+    if kind not in LEGACY_KIND_SEATS:
+        raise seat.SeatError("UNKNOWN_KIND", "unknown kind %r" % kind)
+    return list(LEGACY_KIND_SEATS[kind])
+
+
+def resolve_table(raw, now, engine_mode=None):
+    seat.check_table(raw)
+    return seat.resolve_table(raw, now, engine_mode)
+
+
+def resolve_kind(table, kind, dispatch=None, model=None, effort=None, reason=None):
+    """Resolve task-kind profiles and explicit, reasoned overrides."""
+    if kind not in table.get("task_kinds", {}):
+        raise seat.SeatError("UNKNOWN_KIND", "unknown kind %r" % kind)
+    profiles = table["task_kinds"][kind]
+    if any(pick["effort"] in ("max", "ultra") or pick["model"] in ("fable", "astra")
+           for pick in (profiles["codex"], profiles["claude"])):
+        raise seat.SeatError("INVALID_TABLE", "kind defaults cannot use max, ultra or premium models")
+    if dispatch not in (None, "codex", "workflow", "agent_tool"):
+        raise seat.SeatError("BAD_DISPATCH", "unknown dispatch %r" % dispatch)
+    engine = ("codex" if dispatch == "codex" else "claude") if dispatch else next(
+        (engine for engine in ("codex", "claude") if engine in table["engines_available"]), None)
+    if engine is None:
+        raise seat.SeatError("ENGINE_UNAVAILABLE", "no engine is available")
+    pick = dict(profiles[engine])
+    overridden = any(value is not None for value in (model, effort, reason))
+    if overridden:
+        if not model or not effort or not isinstance(reason, str) or seat._lacks_alnum(reason):
+            raise seat.SeatError("OVERRIDE_INCOMPLETE", "model, effort and a non-empty reason are required")
+        alias = next((alias for alias, entry in table["models"].items()
+                      if model in (alias, entry["id"])), None)
+        if alias is None:
+            raise seat.SeatError("UNKNOWN_MODEL", "unknown model %r" % model)
+        if effort not in table["effort_order"]:
+            raise seat.SeatError("INVALID_EFFORT", "effort %r is not in effort_order" % effort)
+        engine = table["models"][alias]["engine"]
+        expected = "codex" if dispatch == "codex" else "claude"
+        if dispatch is not None and engine != expected:
+            raise seat.SeatError("DISPATCH_MISMATCH", "override model does not match the requested dispatch")
+        if dispatch == "agent_tool" and effort in ("max", "ultra"):
+            raise seat.SeatError("INVALID_EFFORT", "the Agent path stops at xhigh; %s is unmeasured" % effort)
+        pick = {"model": alias, "effort": effort}
+        if dispatch is None:
+            dispatch = "codex" if engine == "codex" else "workflow"
+    alias, level = pick["model"], pick["effort"]
+    entry = table["models"][alias]
+    if entry["engine"] != engine:
+        raise seat.SeatError("DISPATCH_MISMATCH", "profile model has the wrong engine")
+    if engine not in table["engines_available"]:
+        raise seat.SeatError("ENGINE_UNAVAILABLE", "engine %r is not available" % engine)
+    if alias in table["subagent_forbid"]:
+        raise seat.SeatError("FORBIDDEN_MODEL", "model %r is forbidden for subagents" % alias)
+    if level not in table["effort_order"]:
+        raise seat.SeatError("INVALID_EFFORT", "unknown effort %r" % level)
+    # The Workflow cap answers Workflow kills of long xhigh runs; the Agent tool's effort holds.
+    workflow = engine == "claude" and dispatch != "agent_tool"
+    cap = table["workflow_effort_cap"].get(alias) if workflow else None
+    capped_from = None
+    if cap and table["effort_order"].index(level) > table["effort_order"].index(cap):
+        capped_from, level = level, cap
+    if not table["rates"][engine].get(entry["id"]):
+        raise seat.SeatError("NO_RATE", "no rate row for " + entry["id"])
+    return dict(kind=kind, engine=engine, engine_mode=table["engine_mode"],
+                dispatch=dispatch or ("codex" if engine == "codex" else "workflow"),
+                model_id=entry["id"], model_alias=alias if dispatch == "agent_tool" else None,
+                effort=level, effort_source="frontmatter" if dispatch == "agent_tool"
+                and effort is None else "call_site",
+                agentType=table["plugin"] + ":" + kind.replace("_", "-") if engine == "claude" else None,
+                isolation=None, timeout_s=10800, capped_from=capped_from,
+                overridden=overridden, reason=reason, estimation_cohort=estimation_cohort(kind))
+
+
+def fleet_resolve(args, error):
+    try:
+        table = resolve_table(seat.load_table(), args.now or seat._now_utc_iso(), args.engine_mode)
+        return resolve_kind(table, args.kind, "codex", args.model, args.effort, args.reason)
+    except seat.SeatError as exc:
+        raise error(exc.code, "%s: %s" % (exc.code, exc.message))
+
+
+def cohort_fleet(fleet, resolved):
+    table = seat.load_table()
+    alias = next(alias for alias, model in table["models"].items() if model == resolved["model_id"])
+    names = [name for name in estimation_cohort(resolved["kind"])
+             if LEGACY_PROFILES[name] == (alias, resolved["effort"])]
+    names += [resolved["kind"]]
+    resolved["estimation_cohort"] = names
+    def fold(path, **kwargs):
+        rows = fleet.fold_ledger(path, **kwargs)
+        chains = {(r.get("fleet"), r.get("item")) for r in rows.values()
+                  if r.get("attempt") == 1 and r.get("seat") in names
+                  and r.get("effort") == resolved["effort"]}
+        return {key: dict(row, seat=resolved["kind"]) for key, row in rows.items()
+                if (row.get("fleet"), row.get("item")) in chains}
+    return SimpleNamespace(**dict(vars(fleet), fold_ledger=fold))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="kind")
+    parser.add_argument("command", choices=["resolve"])
+    parser.add_argument("kind")
+    for option in ("seats", "now", "engine-mode", "dispatch", "model", "effort", "reason"):
+        parser.add_argument("--" + option)
+    args = parser.parse_args(argv)
+    try:
+        table = resolve_table(seat.load_table(args.seats), args.now or seat._now_utc_iso(), args.engine_mode)
+        result = resolve_kind(table, args.kind, args.dispatch, args.model, args.effort, args.reason)
+    except seat.SeatError as exc:
+        sys.stderr.write("kind: %s: %s\n" % (exc.code, exc.message))
+        return 2
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

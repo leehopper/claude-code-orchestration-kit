@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Refuse to commit what must never enter this repo.
+
+Auth files, ledgers and spend data, session transcripts, Workflow journals and
+Codex rollouts are refused by path. A renamed transcript or rollout is refused
+by its first line, and secret-shaped strings are refused by pattern.
+
+Usage:
+  check-paths                 check the staged files (what .githooks/pre-commit runs)
+  check-paths --all           check every tracked file
+  check-paths --pushed        check every commit being pushed, on every ref in the push (reads
+                               pre-push's stdin lines; what .githooks/pre-push runs)
+  check-paths PATH [PATH...]  check the named paths, read from disk
+
+Exit 0 when clean, 1 when anything is refused, 2 on a usage or git error.
+"""
+import fnmatch
+import json
+import re
+import subprocess
+import sys
+
+# (category, basename globs), matched case-insensitively against the file name.
+NAME_RULES = [
+    ("auth", [".env", ".env.*", "*.env", "auth.json", "auth-*.json", "auth.*.json",
+              ".credentials.json", "credentials.json", "credentials-*.json", "credentials.*.json",
+              "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", ".netrc"]),
+    ("managed-config", ["config.toml"]),
+    ("ledger", ["*ledger*.jsonl", "*ledger*.json", "*ledger*.csv", "spend*.jsonl", "spend*.json",
+                "spend*.csv"]),
+    ("transcript", ["journal.jsonl", "agent-*.jsonl", "*.transcript.jsonl"]),
+    ("codex-rollout", ["rollout-*.jsonl", "*.rollout.jsonl"]),
+]
+NAME_ALLOW = {".env.example", "credentials-example.json", "auth-example.json"}
+# The repo is meant to hold the ledger schema only, never ledger content. This exempts the
+# ledger category only: a name that also matches an auth (or other) rule stays refused.
+NAME_ALLOW_GLOBS = ["*.schema.json"]
+# Claude Code names a session transcript <uuid>.jsonl.
+UUID_JSONL = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$")
+
+# (category, directory names), matched against every directory component.
+DIR_RULES = [
+    ("auth", {".codex", ".ssh", ".aws"}),
+    ("ledger", {"ledgers", "state", "orchestration-state"}),
+    ("transcript", {"sessions", "transcripts", "subagents"}),
+]
+
+KEY_PATTERNS = [
+    ("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
+    ("openai-key", re.compile(r"sk-(?:proj-)?[A-Za-z0-9]{32,}")),
+    ("github-token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,}")),
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("oauth-token", re.compile(r"\"(?:access|refresh|id)_token\"\s*:\s*\"[A-Za-z0-9._-]{20,}\"")),
+]
+
+
+
+def check_path(path):
+    """Return (category, reason) when the path alone is refused, else None."""
+    parts = [p for p in path.replace("\\", "/").split("/") if p]
+    if not parts:
+        return None
+    name = parts[-1].lower()
+    for category, dirs in DIR_RULES:
+        for part in parts[:-1]:
+            if part.lower() in dirs:
+                return category, "directory %s/" % part
+    if name in NAME_ALLOW:
+        return None
+    if UUID_JSONL.match(name):
+        return "transcript", "file name is a session id"
+    for category, globs in NAME_RULES:
+        for glob in globs:
+            if fnmatch.fnmatchcase(name, glob):
+                if category == "ledger" and any(fnmatch.fnmatchcase(name, g) for g in NAME_ALLOW_GLOBS):
+                    return None
+                return category, "file name matches %s" % glob
+    return None
+
+
+def check_content(data):
+    """Return (category, reason) when the content is refused, else None."""
+    if b"\x00" in data[:8192]:
+        return None
+    text = data.decode("utf-8", errors="replace")
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        # Cheap prefilter before the JSON parse, so scanning every line of a large
+        # non-transcript file stays fast: only a line shaped like a marker row pays for it.
+        if not stripped.startswith("{"):
+            continue
+        if "parentUuid" not in stripped and "session_meta" not in stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            if "parentUuid" in row and "sessionId" in row:
+                return "transcript", "a line is a Claude Code session row"
+            if row.get("type") == "session_meta":
+                return "codex-rollout", "a line is a Codex rollout session_meta row"
+
+    for label, pattern in KEY_PATTERNS:
+        if pattern.search(text):
+            return "auth", "content matches the %s pattern" % label
+    return None
+
+
+def git(*args):
+    proc = subprocess.run(("git",) + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
+        sys.exit(2)
+    return proc.stdout
+
+
+def staged_files():
+    out = git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
+    return [p for p in out.decode("utf-8", errors="replace").split("\0") if p]
+
+
+def tracked_files():
+    out = git("ls-files", "-z")
+    return [p for p in out.decode("utf-8", errors="replace").split("\0") if p]
+
+
+def read_disk(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except (IsADirectoryError, FileNotFoundError):
+        return b""
+
+
+def read_staged(path):
+    return git("show", ":" + path)
+
+
+ZERO_SHA = "0" * 40
+
+
+def pushed_commits(local_sha, remote_sha):
+    """Return the commit ids being pushed for one pre-push ref update line."""
+    if remote_sha == ZERO_SHA:
+        # A new ref on the remote: everything reachable from local_sha that no remote-tracking
+        # ref already has.
+        out = git("rev-list", local_sha, "--not", "--remotes")
+    else:
+        out = git("rev-list", "%s..%s" % (remote_sha, local_sha))
+    return [c for c in out.decode("utf-8", errors="replace").split("\n") if c]
+
+
+def commit_files(commit):
+    # -m walks each parent of a merge commit too, so a file the merge itself introduces
+    # (present in neither parent) is still seen; that can repeat a path across parents.
+    out = git("diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--diff-filter=ACMR", "-z",
+              "--root", commit)
+    seen = set()
+    paths = []
+    for path in out.decode("utf-8", errors="replace").split("\0"):
+        if path and path not in seen:
+            seen.add(path)
+            paths.append(path)
+    return paths
+
+
+def read_blob(commit, path):
+    proc = subprocess.run(("git", "show", "%s:%s" % (commit, path)),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
+        sys.exit(2)
+    return proc.stdout
+
+
+def check_pushed(lines):
+    """Return [(commit, path, category, reason), ...] for every refused blob in the push."""
+    refused = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 4:
+            sys.stderr.write("check-paths: malformed pre-push input line: %r\n" % line)
+            sys.exit(2)
+        _local_ref, local_sha, _remote_ref, remote_sha = parts
+        if local_sha == ZERO_SHA:
+            continue  # a branch deletion: nothing new is being pushed
+        for commit in pushed_commits(local_sha, remote_sha):
+            for path in commit_files(commit):
+                verdict = check_path(path) or check_content(read_blob(commit, path))
+                if verdict:
+                    refused.append((commit, path, verdict[0], verdict[1]))
+    return refused
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if argv == ["--pushed"]:
+        refused = check_pushed(sys.stdin)
+        for commit, path, category, reason in refused:
+            sys.stderr.write("check-paths: refused [%s] %s %s (%s)\n" %
+                             (category, commit[:7], path, reason))
+        if refused:
+            sys.stderr.write("check-paths: %d path(s) refused across the pushed commits. Auth, "
+                             "ledgers, transcripts and Codex rollouts never enter this repo.\n" %
+                             len(refused))
+            return 1
+        return 0
+    if argv == ["--all"]:
+        paths, reader = tracked_files(), read_disk
+    elif argv and not argv[0].startswith("--"):
+        paths, reader = argv, read_disk
+    elif not argv or argv == ["--staged"]:
+        paths, reader = staged_files(), read_staged
+    else:
+        sys.stderr.write(__doc__)
+        return 2
+
+    refused = []
+    for path in paths:
+        verdict = check_path(path) or check_content(reader(path))
+        if verdict:
+            refused.append((path, verdict[0], verdict[1]))
+    for path, category, reason in refused:
+        sys.stderr.write("check-paths: refused [%s] %s (%s)\n" % (category, path, reason))
+    if refused:
+        sys.stderr.write("check-paths: %d path(s) refused. Auth, ledgers, transcripts and Codex "
+                         "rollouts never enter this repo.\n" % len(refused))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

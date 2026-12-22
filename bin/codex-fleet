@@ -1,0 +1,1023 @@
+#!/usr/bin/env python3
+"""Run prompts or batches with validation, meter preflight, priced attempts and durable state."""
+import argparse
+import datetime
+import glob
+import importlib.machinery, importlib.util
+import json
+import os
+import re
+import runpy
+import shlex
+import signal
+import string
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+native = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex_native.py"))
+
+LIMIT_MARKERS = re.compile(
+    r"usage limit|rate limit|you've hit your|too many requests|\b429\b|quota", re.IGNORECASE
+)
+
+# An item id is used verbatim as a path component (results/<id>..., logs/<id>...,
+# prompts/<id>.txt); this shape refuses '.', '..' and anything with a path separator
+ITEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+EXIT_OK = 0
+EXIT_FAILURES = 1
+EXIT_USAGE = 2
+EXIT_LIMIT = 3
+EXIT_FIELDS = 4
+
+_LEDGER_LOCK = threading.Lock()
+_BUDGET_MODULE = None
+
+
+class FleetError(Exception):
+    """A launcher or routing refusal, printed with the codex-fleet prefix."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _Missing(dict):
+    """str.format_map helper: leave unknown placeholders visible instead of raising."""
+
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
+def _now_iso(precise=False):
+    return datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ" if precise else "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _load_budget():
+    global _BUDGET_MODULE
+    if _BUDGET_MODULE is None:
+        try:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-budget")
+            loader = importlib.machinery.SourceFileLoader("agent_budget", path)
+            spec = importlib.util.spec_from_loader("agent_budget", loader)
+            _BUDGET_MODULE = importlib.util.module_from_spec(spec)
+            loader.exec_module(_BUDGET_MODULE)
+        except BaseException as exc:
+            _BUDGET_MODULE = None
+            raise FleetError("AGENT_BUDGET_UNAVAILABLE",
+                             "agent-budget unavailable: %s" % type(exc).__name__)
+    return _BUDGET_MODULE
+
+
+def state_dir():
+    value = os.environ.get("OKIT_STATE_DIR") or "~/.claude/orchestration-state"
+    return os.path.abspath(os.path.expanduser(value))
+
+
+def ledger_path():
+    return os.path.join(state_dir(), "ledgers", "codex.jsonl")
+
+
+def fleet_dir(name):
+    return os.path.join(state_dir(), "fleets", name)
+
+
+def write_receipt(path, receipt):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + "." + uuid.uuid4().hex + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(receipt, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+
+
+def _repo_root():
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+
+
+def check_usage(usage, fields):
+    """The usage field check, module level so bin/reconcile runs the
+    same one over a rollout's record. Returns a list of problem strings (empty when
+    every required field is present as a non-negative int; bool is not an int here).
+    """
+    problems = []
+    for name in fields:
+        if not isinstance(usage, dict) or name not in usage:
+            problems.append("%s missing" % name)
+            continue
+        value = usage[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            problems.append("%s not a non-negative integer" % name)
+    return problems
+
+
+def required_usage_fields(seats_path=None):
+    """seats.json ledger.codex_fields, read at call time (never hard-coded)."""
+    path = seats_path or os.path.join(_repo_root(), "seats.json")
+    with open(path, "r", encoding="utf-8") as handle:
+        table = json.load(handle)
+    return list(table["ledger"]["codex_fields"])
+
+
+def attempt_usage(total, rows, thread_id, attempt_id):
+    """Subtract the preceding known thread total; legacy usage held that total too."""
+    fields = required_usage_fields()
+    previous = {}
+    for row in rows.values():
+        if not thread_id or row.get("thread_id") != thread_id:
+            continue
+        if row.get("attempt_id") == attempt_id:
+            break
+        baseline = row.get("thread_usage", row.get("usage") if row.get("attributed") else None)
+        if not check_usage(baseline, fields):
+            previous = baseline
+    return {name: total[name] - previous.get(name, 0) for name in fields}
+
+
+def parse_events(lines):
+    """thread_id, usage, final_text, errors (list of messages), failed (bool),
+    turn_completed_seen (bool) from an iterable of raw JSONL lines. A malformed
+    line is skipped, never fatal.
+    """
+    thread_id = None
+    usage = None
+    final_text = None
+    errors = []
+    failed = False
+    turn_completed_seen = False
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            event = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        etype = event.get("type")
+        if etype == "thread.started" and thread_id is None:
+            thread_id = event.get("thread_id")
+        elif etype == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                final_text = item.get("text")
+        elif etype == "turn.completed":
+            turn_completed_seen = True
+            usage = event.get("usage")
+        elif etype == "turn.failed":
+            failed = True
+            error = event.get("error")
+            message = error.get("message") if isinstance(error, dict) else None
+            if message is not None:
+                errors.append(message)
+        elif etype == "error":
+            message = event.get("message")
+            if message is not None:
+                errors.append(message)
+    return {"thread_id": thread_id, "usage": usage, "final_text": final_text,
+            "errors": errors, "failed": failed,
+            "turn_completed_seen": turn_completed_seen}
+
+
+def classify(exit_code, events, stderr_text, timed_out, parsed):
+    if timed_out:
+        return "timeout"
+    errors = events.get("errors") or []
+    marker_hit = exit_code != 0 and (
+        any(LIMIT_MARKERS.search(message) for message in errors) or
+        LIMIT_MARKERS.search(stderr_text or "") is not None
+    )
+    if marker_hit:
+        return "usage_limit"
+    if events.get("failed"):
+        return "turn_failed"
+    # An error is recovered when the turn still completed and codex exited clean.
+    if errors and not (exit_code == 0 and events.get("turn_completed_seen")):
+        return "error"
+    if exit_code != 0:
+        return "nonzero_exit"
+    if parsed is None:
+        return "unparseable"
+    return "completed"
+
+
+def append_row(path, row):
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    line = json.dumps(row) + "\n"
+    with _LEDGER_LOCK:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line)
+
+
+def fold_ledger(path, *, with_started_at=False):
+    out = {}
+    starts = {}
+    if not os.path.isfile(path):
+        return out
+    with open(path, "r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                row = json.loads(stripped)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            attempt_id = row.get("attempt_id")
+            if not isinstance(attempt_id, str) or not attempt_id:
+                continue
+            if with_started_at:
+                if attempt_id not in starts:
+                    starts[attempt_id] = row.get("started_at", row.get("ts"))
+                current = dict(row)
+                current["started_at"] = starts[attempt_id]
+                out[attempt_id] = current
+            else:
+                out[attempt_id] = row
+    return out
+
+
+def _drain_stdout(proc, log_path, lines_out, on_thread_started, activity):
+    """Reader-thread target: copy stdout verbatim into log_path and, on the
+    first thread.started event, call on_thread_started(thread_id) once.
+    """
+    triggered = False
+    with open(log_path, "w", encoding="utf-8") as log:
+        for raw_line in proc.stdout:
+            log.write(raw_line)
+            log.flush()
+            lines_out.append(raw_line)
+            try:
+                event = json.loads(raw_line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and isinstance(event.get("type"), str):
+                native["record_event"](activity, event)
+                write_receipt(log_path + ".activity.json", activity)
+                if not triggered and event["type"] == "thread.started":
+                    triggered = True
+                    on_thread_started(event.get("thread_id"))
+    try:
+        proc.stdout.close()
+    except Exception:
+        pass
+
+
+def profile_rules(roots):
+    """The profile's filesystem table: deny Codex's login and config in every Codex home, write each root."""
+    homes = [os.path.expanduser("~/.codex")]
+    if os.environ.get("CODEX_HOME"):
+        homes.append(os.environ["CODEX_HOME"])
+    filesystem = {root: "write" for root in roots}
+    for home in homes:  # denies last, so no write root can replace one; literal and resolved paths
+        for name in ("auth.json", "config.toml"):
+            path = os.path.join(os.path.abspath(home), name)
+            filesystem.update({path: "deny", os.path.realpath(path): "deny"})
+    # JSON strings are TOML basic strings, except DEL, which TOML wants escaped.
+    return ",".join(json.dumps(path, ensure_ascii=False).replace("\x7f", "\\u007f") + "="
+                    + json.dumps(access) for path, access in filesystem.items())
+
+
+class Fleet:
+    def __init__(self, args):
+        self.args = args
+        if (args.collect or args.status) and not args.items and not args.template:
+            self.items = None
+            return
+        self.required_fields = required_usage_fields()
+        with open(args.template, "r", encoding="utf-8") as handle:
+            self.template = handle.read()
+        self.schema = None
+        if args.schema:
+            with open(args.schema, "r", encoding="utf-8") as handle:
+                self.schema = json.load(handle)
+        self.items = []
+        seen_ids = set()
+        with open(args.items, "r", encoding="utf-8") as handle:
+            for raw_line in handle:
+                if raw_line.strip():
+                    item = json.loads(raw_line)
+                    item_id = str(item["id"])
+                    if not ITEM_ID_RE.match(item_id):
+                        raise ValueError("invalid item id: %s" % item_id)
+                    if item_id in seen_ids:
+                        raise ValueError("duplicate item id: %s" % item_id)
+                    seen_ids.add(item_id)
+                    self.items.append(item)
+        self.item_by_id = {str(item["id"]): item for item in self.items}
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        for flag in ("limit_hit", "fields_changed", "any_abandoned", "cancelled"):
+            setattr(self, flag, False)
+        self.progress_count = 0
+        self.processes = set()
+
+    def cancel(self, signum, frame):
+        self.cancelled = True
+        self.stop.set()
+        with self.lock:
+            for proc in self.processes:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        raise KeyboardInterrupt
+
+    # -- rendering ------------------------------------------------------
+    def render(self, item):
+        fields = {
+            k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v)
+            for k, v in item.items()
+        }
+        return string.Formatter().vformat(self.template, (), _Missing(fields))
+
+    def render_checked(self, item_id):
+        """render() for one item id, a template error raised as FleetError."""
+        if self.args.resume:
+            return self.args.resume_prompt
+        try:
+            return self.render(self.item_by_id[item_id])
+        except (ValueError, IndexError) as exc:
+            raise FleetError("TEMPLATE_ERROR",
+                             "template error for item %s: %s" % (item_id, exc))
+
+    def conforms(self, obj):
+        """Reuse the seat validator for the API's output schema."""
+        if self.schema is None:
+            return True
+        kind = getattr(self, "kind", None) or runpy.run_path(os.path.join(_repo_root(), "bin", "kind"))
+        try:
+            return not kind["seat"].validate_schema(obj, self.schema)
+        except kind["seat"].SeatError as exc:
+            sys.stderr.write("codex-fleet: output schema: %s\n" % exc)
+            return False
+
+    def _parse_text(self, text):
+        if not isinstance(text, str) or not text.strip():
+            return None
+        if getattr(self.args, "plain_text", False):
+            return text
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+        try:
+            obj = json.loads(cleaned)
+        except (ValueError, TypeError):
+            return None
+        return obj if self.conforms(obj) else None
+
+    def _ensure_dirs(self):
+        base = fleet_dir(self.args.name)
+        for sub in ("prompts", "results", "logs"):
+            os.makedirs(os.path.join(base, sub), exist_ok=True)
+
+    def _resolve(self):
+        self.kind = runpy.run_path(os.path.join(_repo_root(), "bin", "kind"))
+        self.profile_args = argparse.Namespace(**vars(self.args))
+        if self.args.network and not (self.args.model or self.args.effort):
+            self.profile_args.reason = None  # A network reason alone is not a profile override.
+        return self.kind["fleet_resolve"](self.profile_args, FleetError)
+
+    # -- the Codex command ------------------------------------------------
+    def command(self, item_id, attempt, resolved, out_file, prompt, boundary=None):
+        search = ["--search"] if "--search" in self.args.codex_arg else []  # a top-level flag, before exec
+        rules = profile_rules(boundary.roots if boundary else ())
+        # A legacy -s/--sandbox flag would override the permission profile, including its denies.
+        cmd = [
+            self.args.codex_bin, *search, "exec",
+            "-c", 'default_permissions="okit"',
+            "-c", "permissions.okit.extends=" + json.dumps(":workspace" if self.args.write else ":read-only"),
+            "-c", "permissions.okit.filesystem={" + rules + "}",
+            "-c", "permissions.okit.network.enabled=" + str(self.args.network).lower(),
+            "-C", self.args.cwd,
+        ]
+        if self.args.resume:
+            cmd.append("resume")
+        cmd += [
+            "--json", "--skip-git-repo-check",
+            "-m", resolved["model_id"],
+            "-c", "model_reasoning_effort=%s" % resolved["effort"],
+            "-o", out_file,
+        ]
+        if self.args.schema:
+            cmd += ["--output-schema", self.args.schema]
+        cmd += [value for value in self.args.codex_arg if value != "--search"]
+        if self.args.resume:
+            cmd.append(self.args.resume_thread)
+        cmd.append(prompt)
+        return cmd
+
+    # -- one attempt ------------------------------------------------------
+    def run_attempt(self, item_id, attempt, resolved, bound):
+        base = fleet_dir(self.args.name)
+        out_file = os.path.join(base, "results", "%s.attempt%d.out" % (item_id, attempt))
+        log_file = os.path.join(base, "logs", "%s.attempt%d.jsonl" % (item_id, attempt))
+        stderr_file = os.path.join(base, "logs", "%s.attempt%d.stderr" % (item_id, attempt))
+
+        attempt_id = "%s/%s/%d" % (self.args.name, item_id, attempt)
+        row_base = {
+            "v": 1, "started_at": _now_iso(), "attempt_id": attempt_id,
+            "fleet": self.args.name, "item": item_id,
+            "attempt": attempt, "seat": self.args.kind, "model": resolved["model_id"],
+            "effort": resolved["effort"], "escalated": bool(resolved.get("escalated")),
+            "escalation_on": resolved.get("on"), "escalation_reason": resolved.get("reason"),
+            "cwd": self.args.cwd, "timeout_s": bound, "timeout_reason": None,
+            "codex_args": self.args.codex_arg, "thread_usage": None,
+            "network_reason": self.args.reason if self.args.network else None,
+        }
+
+
+        started = time.monotonic()
+
+        # Validate before spawning; a refusal writes no attempt row.
+        prompt = self.render_checked(item_id)
+
+        boundary = native["GitBoundary"](self.args.cwd, self.args.write)
+        cmd = self.command(item_id, attempt, resolved, out_file, prompt, boundary)
+
+        opened = {"written": False, "thread_id": getattr(self.args, "resume_thread", None)}
+        open_lock = threading.Lock()
+
+        def mark_open(thread_id):
+            with open_lock:
+                if opened["written"]:
+                    return
+                opened["written"] = True
+                opened["thread_id"] = thread_id
+                row = dict(row_base, ts=_now_iso(), thread_id=thread_id, outcome=None,
+                                stop_reason="in_progress", usage=None, usage_source=None,
+                                attributed=False, wall_s=0.0, exit_code=None)
+                append_row(ledger_path(), row)
+
+        terminal_written = False
+        # A launcher-error row requires a process that may have spawned.
+        may_have_spawned = False
+        proc = None
+        try:
+            self._ensure_dirs()
+            with open(os.path.join(base, "prompts", "%s.txt" % item_id), "w", encoding="utf-8") as handle:
+                handle.write(prompt)  # The prompt this attempt launches, not a stale dry-run rendering.
+            lines = []
+            with open(stderr_file, "w", encoding="utf-8") as err_handle:
+                may_have_spawned = True
+                try:
+                    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=err_handle,
+                                            text=True, start_new_session=True)
+                except (OSError, ValueError):
+                    may_have_spawned = False
+                    raise
+                with self.lock:
+                    self.processes.add(proc)
+                    if self.cancelled:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                activity = {"last_event_at": time.time(), "open_items": {}}
+                reader = threading.Thread(target=_drain_stdout,
+                                          args=(proc, log_file, lines, mark_open, activity),
+                                          daemon=True)
+                reader.start()
+                timeout_reason = None
+                while proc.poll() is None:
+                    now = time.monotonic()
+                    if now - started >= bound:
+                        timeout_reason = "backstop"
+                        break
+                    try:
+                        proc.wait(timeout=min(1, bound - (now - started)))
+                    except subprocess.TimeoutExpired:
+                        pass
+                if timeout_reason:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    try:
+                        proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        pass
+                # The process has ended; a stray process that escaped the group can
+                # still hold the inherited stdout pipe open. Give the drain a short
+                # grace period and proceed with whatever lines arrived rather than
+                # blocking the attempt on it.
+                reader.join(timeout=2)
+            mark_open(opened["thread_id"])
+
+            wall = time.monotonic() - started
+            with open(stderr_file, "r", encoding="utf-8") as handle:
+                stderr_text = handle.read()
+            events = parse_events(lines)
+            thread_id = opened["thread_id"] or events["thread_id"]
+
+            if os.path.isfile(out_file):
+                with open(out_file, "r", encoding="utf-8") as handle:
+                    text = handle.read()
+            else:
+                text = events["final_text"]
+            parsed = self._parse_text(text)
+
+            stop_reason = classify(proc.returncode, events, stderr_text, timeout_reason, parsed)
+
+            usage = events["usage"]
+            usage_source = None
+            attributed = False
+            if events["turn_completed_seen"]:
+                problems = check_usage(usage, self.required_fields)
+                if not problems and self.args.resume:
+                    usage = attempt_usage(usage, fold_ledger(ledger_path()), thread_id, attempt_id)
+                    problems = check_usage(usage, self.required_fields)
+                if problems:
+                    stop_reason = "usage_fields_changed"
+                    for message in problems:
+                        sys.stderr.write("codex-fleet: usage fields changed: %s\n"
+                                         % message)
+                else:
+                    attributed = True
+                    usage_source = "turn.completed"
+
+            outcome = "solved" if stop_reason == "completed" else "abandoned"
+            row = dict(row_base, ts=_now_iso(), thread_id=thread_id, outcome=outcome,
+                            stop_reason=stop_reason, usage=usage, thread_usage=events["usage"],
+                            usage_source=usage_source,
+                            attributed=attributed, wall_s=wall, exit_code=proc.returncode,
+                            timeout_reason=timeout_reason)
+            append_row(ledger_path(), row)
+            terminal_written = True
+            # Child totals can arrive after turn.completed; reconcile refreshes them later too.
+            try:
+                rollout = runpy.run_path(os.path.join(_repo_root(), "bin", "reconcile"))
+                updated = rollout["capture_subagents"](
+                    row, fold_ledger(ledger_path()), rollout["_default_sessions_dir"]())
+                if updated != row:
+                    row = updated
+                    append_row(ledger_path(), row)
+            except Exception as exc:
+                sys.stderr.write("codex-fleet: subagent usage pending reconcile: %s\n" % exc)
+                row = dict(row, subagents_pending=True)
+                append_row(ledger_path(), row)
+
+            if stop_reason == "completed" and parsed is not None:
+                result_path = os.path.join(base, "results", "%s.json" % item_id)
+                write_receipt(result_path, parsed)
+            return row
+        except (OSError, ValueError) as exc:
+            if may_have_spawned:
+                raise
+            raise FleetError("LAUNCH_ERROR",
+                             "could not start codex for item %s: %s" % (item_id, exc))
+        finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=30)
+            with self.lock:
+                self.processes.discard(proc)
+            # Flush a terminal attempt even when an exception escapes.
+            if not terminal_written and may_have_spawned:
+                row = dict(row_base, ts=_now_iso(), thread_id=opened.get("thread_id"),
+                                outcome="abandoned", usage=None,
+                                stop_reason="launcher_error",
+                                usage_source=None, attributed=False,
+                                wall_s=time.monotonic() - started, exit_code=None)
+                append_row(ledger_path(), row)
+                try:
+                    with open(stderr_file, "a", encoding="utf-8") as handle:
+                        handle.write(traceback.format_exc())
+                except OSError:
+                    pass
+
+    def _bump_progress(self):
+        with self.lock:
+            self.progress_count += 1
+            total = self.progress_count
+        if self.args.prompt is None and self.args.progress and total % self.args.progress == 0:
+            print("progress %d/%d" % (total, len(self.items)), flush=True)
+
+    # -- per-item attempts ------------------------------------------------
+    def do_item(self, item_id):
+        if self.stop.is_set():
+            return
+        result_path = os.path.join(fleet_dir(self.args.name), "results", "%s.json" % item_id)
+        if os.path.isfile(result_path) and not self.args.resume:
+            self._bump_progress()
+            return
+        try:
+            self._run_item(item_id, getattr(self, "first_attempts", {}).get(item_id, 1))
+        finally:
+            self._bump_progress()
+
+    def _run_item(self, item_id, first_attempt=1):
+        resolved = self.base_resolved
+        bound = self.args.timeout if self.args.timeout is not None else resolved["timeout_s"]
+        attempt = first_attempt
+
+        while True:
+            if self.stop.is_set():
+                return
+            try:
+                row = self.run_attempt(item_id, attempt, resolved, bound)
+            except FleetError as exc:
+                if exc.code == "LAUNCH_ERROR" and attempt == first_attempt and not self.args.resume:
+                    attempt += 1
+                    continue
+                self.stop.set()
+                raise
+            reason = row["stop_reason"]
+
+            if reason == "completed":
+                return
+            if row.get("thread_id"):
+                command = "codex-fleet --resume " + shlex.quote(self.args.name)
+                if self.args.prompt is None:
+                    command += " --item " + shlex.quote(item_id)
+                sys.stderr.write("codex-fleet: %s; continue with %s\n" % (reason, command))
+            # These stop the whole fleet, each with its own exit code.
+            flag = {"usage_limit": "limit_hit", "usage_fields_changed": "fields_changed"}.get(reason)
+            if flag:
+                with self.lock:
+                    setattr(self, flag, True)
+                self.stop.set()
+                return
+
+            # Only a failed launch before any thread exists may start over once.
+            if not row.get("thread_id") and attempt == first_attempt:
+                attempt += 1
+                continue
+            with self.lock:
+                self.any_abandoned = True
+            return
+
+    # -- modes --------------------------------------------------------------
+    def dry_run(self):
+        self._require_kind()
+        self._resolve()
+        self._ensure_dirs()
+        base = fleet_dir(self.args.name)
+        for item in self.items:
+            item_id = str(item["id"])
+            rendered = self.render_checked(item_id)
+            path = os.path.join(base, "prompts", "%s.txt" % item_id)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(rendered)
+        print("rendered %d prompt(s) under %s; nothing launched" %
+              (len(self.items), os.path.join(base, "prompts")))
+        return EXIT_OK
+
+    def status(self):
+        rows = fold_ledger(ledger_path())
+        mine = [row for row in rows.values() if row.get("fleet") == self.args.name]
+        base = fleet_dir(self.args.name)
+        results_dir = os.path.join(base, "results")
+        have = set()
+        if os.path.isdir(results_dir):
+            have = {os.path.splitext(name)[0] for name in os.listdir(results_dir)
+                   if name.endswith(".json") and ".attempt" not in name}
+        want = [str(item["id"]) for item in self.items] if self.items is not None else sorted(
+            {row["item"] for row in mine})
+        missing = [item_id for item_id in want if item_id not in have]
+        sums = {}
+        unattributed = 0
+        for row in mine:
+            if row.get("attributed"):
+                usage = row.get("usage") or {}
+                for name, value in usage.items():
+                    sums[name] = sums.get(name, 0) + value
+            else:
+                unattributed += 1
+        print(json.dumps({
+            "fleet": self.args.name, "items": len(want), "done": len(want) - len(missing),
+            "missing": missing[:50], "attempts": len(mine),
+            "attributed_tokens": sums, "unattributed_attempts": unattributed,
+            "threads": {row["attempt_id"]: row.get("thread_id") for row in mine},
+            "running": native["running_status"](base, mine),
+        }))
+        return EXIT_OK
+
+    def collect(self, out_path, pickup=True):
+        base = fleet_dir(self.args.name)
+        rows = []
+        if self.items is None:
+            with open(out_path, encoding="utf-8") as handle:
+                rows = json.load(handle)
+        else:
+            for item in self.items:
+                item_id = str(item["id"])
+                path = os.path.join(base, "results", "%s.json" % item_id)
+                result = None
+                if os.path.isfile(path):
+                    try:
+                        with open(path, "r", encoding="utf-8") as handle:
+                            result = json.load(handle)
+                    except ValueError:
+                        if pickup:
+                            raise
+                        sys.stderr.write("codex-fleet: invalid result for %s\n" % item_id)
+                rows.append({"id": item_id, "result": result})
+            with open(out_path, "w", encoding="utf-8") as handle:
+                json.dump(rows, handle, indent=1, ensure_ascii=False)
+        done = sum(1 for row in rows if row["result"] is not None)
+        if pickup:
+            paths = glob.glob(os.path.join(base, "receipts", "*.json"))
+            receipts = []
+            for path in paths:
+                with open(path, encoding="utf-8") as handle:
+                    receipts.append((path, json.load(handle)))
+            matches = [(p, r) for p, r in receipts if r["result_path"] == os.path.abspath(out_path)]
+            if self.items is None and not matches:
+                raise ValueError("no run receipt matches this result path")
+            if receipts:
+                path, receipt = max(matches or receipts, key=lambda pair: pair[1]["launched_at"])
+                receipt.setdefault("picked_up_at", _now_iso(True))
+                write_receipt(path, receipt)
+            if self.args.prompt is not None:
+                if rows[0]["result"] is not None:
+                    result = rows[0]["result"]
+                    print(result if getattr(self.args, "plain_text", False) else json.dumps(result))
+            else:
+                print("collected %d/%d -> %s" % (done, len(rows), out_path))
+        return EXIT_OK
+
+    def _require_kind(self):
+        if not self.args.kind:
+            raise FleetError("USAGE", "--kind is required")
+
+    def run(self):
+        self._require_kind()
+        self.base_resolved = self._resolve()
+        ids = [str(item["id"]) for item in self.items]
+        results = os.path.join(fleet_dir(self.args.name), "results")
+        pending_ids = [item_id for item_id in ids
+                       if self.args.resume or not os.path.isfile(os.path.join(results, item_id + ".json"))]
+        # Render every pending prompt before the meter is read, a preflight is logged
+        # or any attempt runs: a template error refuses the whole fleet and writes no
+        # ledger row.
+        for item_id in pending_ids:
+            self.render_checked(item_id)
+        if pending_ids:
+            budget = _load_budget()
+            now = self.args.now if self.args.now is not None else _now_iso()
+            result = budget.check_fanout(
+                self.args.kind, self.base_resolved, len(pending_ids), now=now,
+                estimate_credits=self.args.estimate_credits,
+                estimate_reason=self.args.estimate_reason,
+                meter_used_percent=self.args.meter_used_percent,
+                meter_resets_at=self.args.meter_resets_at,
+                meter_reason=self.args.meter_reason, codex_bin=self.args.codex_bin,
+                pending_keys=[(self.args.name, item_id) for item_id in pending_ids],
+                fleet_module=self.kind["cohort_fleet"](budget._load_fleet_module(), self.base_resolved))
+            result.update(cohort=self.base_resolved["estimation_cohort"])
+            sys.stderr.write(budget.format_preflight(result))
+            decision = result["decision"]
+            if decision != "skip":
+                try:
+                    append_row(budget.preflight_log_path(ledger_path()), {
+                        "v": 1, "fleet": self.args.name, "now": now, "preflight": result})
+                except Exception as exc:
+                    message = "preflight log not written: %s" % type(exc).__name__
+                    if decision in ("allow", "warn"):
+                        sys.stderr.write("codex-fleet: %s\n" % message)
+                        return EXIT_USAGE
+                    sys.stderr.write("codex-fleet: warning: %s\n" % message)
+            if result["exit_code"]:
+                return result["exit_code"]
+            self.kind["fleet_resolve"](self.profile_args, FleetError)
+
+        attempts = {item_id: 0 for item_id in ids}
+        for row in fold_ledger(ledger_path()).values():
+            item_id, attempt = row.get("item"), row.get("attempt")
+            if (row.get("fleet") == self.args.name and isinstance(item_id, str) and
+                    item_id in attempts and
+                    isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 0):
+                attempts[item_id] = max(attempts[item_id], attempt)
+        self.first_attempts = {item_id: attempt + 1 for item_id, attempt in attempts.items()}
+
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=self.args.workers) as pool:
+            list(pool.map(self.do_item, ids))
+        wall = time.monotonic() - started
+        if self.args.prompt is None:
+            print(json.dumps({"fleet": self.args.name, "items": len(ids), "wall_s": wall}))
+
+        if self.fields_changed:
+            return EXIT_FIELDS
+        if self.limit_hit:
+            return EXIT_LIMIT
+        if self.any_abandoned:
+            return EXIT_FAILURES
+        return EXIT_OK
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="codex-fleet", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    for option in ("name", "items", "template", "prompt", "schema", "cwd", "engine-mode", "now",
+                   "model", "effort", "reason", "estimate-reason",
+                   "meter-resets-at", "meter-reason", "item"):
+        parser.add_argument("--" + option)
+    parser.add_argument("--kind")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--timeout", type=int, default=None)
+    parser.add_argument("--resume", metavar="FLEET")
+    parser.add_argument("--write", action="store_true")
+    parser.add_argument("--codex-arg", action="append", default=[], metavar="ARG")
+    parser.add_argument("--network", action="store_true")
+    parser.add_argument("--codex-bin", default="codex")
+    parser.add_argument("--progress", type=int, default=10)
+    parser.add_argument("--estimate-credits", type=float)
+    parser.add_argument("--meter-used-percent", type=float)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--status", action="store_true")
+    mode.add_argument("--collect", metavar="OUT.json")
+    return parser
+
+
+def resume_args(args):
+    if args.items or args.template or args.schema or args.dry_run or args.status or args.collect:
+        raise ValueError("--resume cannot be combined with batch inputs or modes")
+    if args.name != args.resume:
+        raise ValueError("--name must match --resume")
+    rows = [r for r in fold_ledger(ledger_path()).values() if r.get("fleet") == args.name]
+    if args.item:
+        rows = [r for r in rows if r["item"] == args.item]
+    if len({r["item"] for r in rows}) != 1 or not any(r.get("thread_id") for r in rows):
+        raise ValueError("--resume requires --item for a batch and a recorded thread_id")
+    previous = max(rows, key=lambda r: r["attempt"])
+    if not previous.get("thread_id"):
+        raise ValueError("latest attempt has no recorded thread_id")
+    args.item = previous["item"]
+    contexts = []
+    for path in glob.glob(os.path.join(fleet_dir(args.name), "receipts", "*.json")):
+        with open(path, encoding="utf-8") as handle:
+            receipt = json.load(handle)
+        if receipt.get("context") and any(
+                r.get("attempt_id", "").startswith(args.name + "/" + args.item + "/")
+                for r in receipt.get("attempts", [])):
+            contexts.append(receipt)
+    context = max(contexts, key=lambda r: r["launched_at"])["context"] if contexts else None
+    if not context:
+        raise ValueError("--resume requires a run receipt with launch context")
+    if (args.model or args.effort) and not args.reason:
+        raise ValueError("--resume profile overrides require --reason")
+    args.kind = args.kind or previous["seat"]
+    args.model, args.effort = args.model or previous["model"], args.effort or previous["effort"]
+    args.reason = args.reason or previous.get("escalation_reason") or "resume previous profile"
+    args.cwd, args.write = args.cwd or context["cwd"], args.write or context["write"]
+    args.items, args.template, args.schema = (context[k] for k in ("items", "template", "schema"))
+    args.resume_thread = previous["thread_id"]
+    args.resume_prompt = args.prompt if args.prompt is not None else "Continue."
+    args.prompt = args.resume_prompt if context["single"] else None
+    return context["single"]
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.kind and not (args.status or args.collect or args.resume):
+        parser.error("--kind is required")
+    single = args.prompt is not None or bool(args.resume)
+    if not args.name and not single:
+        parser.error("--name is required for batches")
+    run_id = uuid.uuid4().hex
+    args.name = args.name or args.resume or "single-" + run_id
+    if not ITEM_ID_RE.fullmatch(args.name):
+        parser.error("invalid fleet name")
+    launch = not (args.dry_run or args.status or args.collect)
+    base = fleet_dir(args.name)
+    if single and launch and not args.resume and glob.glob(os.path.join(base, "results", "*.json")):
+        parser.error("single-prompt fleet already has a result; use a new name")
+    receipt = {"run_id": run_id, "launched_at": _now_iso(True), "state_path": base,
+               "result_path": os.path.join(base, "collected." + run_id + ".json")}
+    before = set(fold_ledger(ledger_path())) if launch else set()
+    fleet, code, cancelled = None, EXIT_USAGE, False
+    if launch:
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        print("codex-fleet: launch", args.name, receipt["launched_at"], file=sys.stderr, flush=True)
+    try:
+        if args.network and not args.reason:
+            raise ValueError("--network requires --reason")
+        if args.resume:
+            single = resume_args(args)
+        elif args.item:
+            raise ValueError("--item requires --resume")
+        native["validate_args"](args)
+        args.plain_text = single and not args.schema
+        if args.kind:
+            receipt.update(kind=args.kind, model=args.model, effort=args.effort,
+                           reason=args.reason)
+        if args.cwd is None:
+            try:
+                args.cwd = os.getcwd()
+            except OSError:
+                raise ValueError("the current directory no longer exists; pass --cwd")
+        if args.timeout is not None and args.timeout <= 0:
+            raise ValueError("--timeout must be positive")
+        if single or args.resume:
+            if not args.resume and (args.items or args.template or not launch):
+                raise ValueError("--prompt cannot be combined with batch inputs or modes")
+            prompt = args.resume_prompt if args.resume else args.prompt
+            prompt = sys.stdin.read() if prompt == "-" else prompt
+            if not prompt.strip() or "\0" in prompt:
+                raise ValueError("--prompt must contain nonempty text without NUL bytes")
+            if args.resume:
+                args.resume_prompt = prompt
+        if single and not args.resume:
+            os.makedirs(base, exist_ok=True)
+            args.items = os.path.join(base, "single.items.jsonl")
+            args.template = os.path.join(base, "single.template.txt")
+            inputs = {args.items: json.dumps({"id": "item", "prompt": prompt}) + "\n",
+                      args.template: '{prompt}'}
+            for path, text in inputs.items():
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+        if bool(args.items) != bool(args.template) or not (args.collect or args.status or args.items):
+            raise ValueError("--items and --template are required for batches")
+        fleet = Fleet(args)
+        if args.resume:
+            fleet.items = [fleet.item_by_id[args.item]]
+        receipt["context"] = dict(cwd=os.path.abspath(args.cwd), write=args.write, single=single,
+                                  **{k: os.path.abspath(getattr(args, k)) if getattr(args, k) else None
+                                     for k in ("items", "template", "schema")})
+        if any(value is not None for value in (
+                args.estimate_credits, args.estimate_reason, args.meter_used_percent,
+                args.meter_resets_at, args.meter_reason)):
+            budget = _load_budget()
+            try:
+                budget.validate_check_flags(
+                    estimate_credits=args.estimate_credits, estimate_reason=args.estimate_reason,
+                    meter_used_percent=args.meter_used_percent, meter_resets_at=args.meter_resets_at,
+                    meter_reason=args.meter_reason, now=args.now)
+            except budget.BudgetError as exc:
+                raise FleetError(exc.code, exc.message)
+        if launch:
+            signal.signal(signal.SIGINT, fleet.cancel)
+            signal.signal(signal.SIGTERM, fleet.cancel)
+            code = fleet.run()
+        elif args.dry_run:
+            code = fleet.dry_run()
+        elif args.status:
+            code = fleet.status()
+        else:
+            code = fleet.collect(args.collect)
+    except FleetError as exc:
+        sys.stderr.write("codex-fleet: " + exc.message + "\n")
+    except (OSError, ValueError) as exc:
+        sys.stderr.write("codex-fleet: %s\n" % exc)
+    except KeyboardInterrupt:
+        code, cancelled = 130, True
+    finally:
+        if launch:
+            try:
+                os.makedirs(base, exist_ok=True)
+                if fleet is not None:
+                    fleet.collect(receipt["result_path"], pickup=False)
+                else:
+                    with open(receipt["result_path"], "w", encoding="utf-8") as handle:
+                        json.dump([], handle)
+                with open(receipt["result_path"], encoding="utf-8") as handle:
+                    results = json.load(handle)
+                done = sum(row["result"] is not None for row in results)
+                if code == EXIT_OK and done < len(results):
+                    code = EXIT_FAILURES
+                rows = [row for key, row in fold_ledger(ledger_path()).items() if key not in before]
+                rows = [row for row in rows if row.get("fleet") == args.name]
+                outcome = "solved" if code == EXIT_OK and done == len(results) else "failed"
+                if code != EXIT_OK:
+                    outcome = "partial" if done else "timed_out" if any(
+                        row.get("stop_reason") == "timeout" for row in rows) else "failed"
+                    if not rows:
+                        outcome = "prelaunch_failed"
+                command = [sys.executable, os.path.abspath(__file__), "--name", args.name]
+                command += ["--collect", receipt["result_path"]]
+                receipt.update(ended_at=_now_iso(True), outcome="cancelled" if cancelled else outcome,
+                               attempts=[{k: row.get(k) for k in
+                                          ("attempt_id", "thread_id", "stop_reason", "timeout_reason")}
+                                         for row in rows],
+                               collect="OKIT_STATE_DIR=" + shlex.quote(state_dir()) + " " +
+                               shlex.join(command))
+                write_receipt(os.path.join(base, "receipts", run_id + ".json"), receipt)
+                if single and code == EXIT_OK:
+                    fleet.collect(receipt["result_path"])
+            except (OSError, ValueError) as exc:
+                sys.stderr.write("codex-fleet: receipt not written: %s\n" % exc)
+                code = EXIT_USAGE
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

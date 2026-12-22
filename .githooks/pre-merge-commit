@@ -1,0 +1,5 @@
+#!/bin/sh
+# Refuses auth files, ledgers, transcripts and Codex rollouts. Enable once per clone:
+#   git config core.hooksPath .githooks
+kit="$(cd "$(dirname "$0")/.." && pwd)"
+exec python3 "$kit/bin/check-paths" --staged

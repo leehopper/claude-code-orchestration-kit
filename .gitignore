@@ -1,0 +1,22 @@
+# Never in this repo: auth, managed config, ledgers and spend data, transcripts.
+.env
+*.env
+auth.json
+*.pem
+*.key
+config.toml
+state/
+ledgers/
+meter-live.json
+*.ledger.jsonl
+*.rollout.jsonl
+rollout-*.jsonl
+sessions/
+journal.jsonl
+agent-*.jsonl
+orchestration-state/
+__pycache__/
+*.pyc
+.DS_Store
+.tmp*/
+node_modules/
