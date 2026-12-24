@@ -2,8 +2,8 @@
 
 The kit has no server and no telemetry. Its author receives nothing from your use of it.
 
-- **Sent:** prompts, and the files the models read, go to OpenAI through your `codex` login and to Anthropic
-  through your `claude` login. Their terms and privacy policies apply. `bin/gauntlet-review` also uses your `gh` login.
+- **Sent:** prompts, and the files Codex reads, go to OpenAI through your `codex` login. Claude subagents run
+  inside your own Claude Code session, which sends to Anthropic. Their terms and privacy policies apply.
 - **Read:** local Claude Code and Codex session files, to count tokens. The budget tools read the account
   details in Codex's `auth.json` to show which account is live, and never print its tokens.
 - **Kept:** `~/.claude/orchestration-state/` (or `$OKIT_STATE_DIR`) holds the ledger, prompts, results, run logs

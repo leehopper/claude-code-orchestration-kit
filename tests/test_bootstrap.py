@@ -32,7 +32,7 @@ BEGIN = "<!-- orchestration-kit:routing:begin -->"
 END = "<!-- orchestration-kit:routing:end -->"
 ROOT_WARNING = ("CLAUDE.md at the plugin root is not loaded as project context. To ship context with "
                 "your plugin, use a skill (skills/<name>/SKILL.md) instead.")
-COMMANDS = ("codex-fleet", "gauntlet-review", "reconcile", "agent-budget", "seat",
+COMMANDS = ("codex-fleet", "reconcile", "agent-budget", "seat",
             "model-mix", "claude-pace", "kind")
 GIT_ID = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"]
 
