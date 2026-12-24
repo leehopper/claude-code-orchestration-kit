@@ -90,7 +90,8 @@ bin/agent-budget --live --brief
 A kind needs three successful runs on the same model family in the last 28 days before the kit can estimate from
 your own history. Until then each run, a resume included, asks for `--estimate-credits` and `--estimate-reason`.
 A credit is the unit OpenAI meters Codex in. The estimate is compared with what is left of your week, and a run
-that would not fit is refused, so guess a realistic upper figure and drop the two flags once you have history.
+that would not fit is refused, so guess a realistic upper figure. Once you have history, drop the two flags; a
+run still asks for them if too many recent ones ended without a known cost.
 Each run prints its name when it starts, for `--resume`.
 
 [How it works](docs/how-it-works.md) covers batches, write access, the ledger and the hooks.
