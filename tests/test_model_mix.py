@@ -38,7 +38,7 @@ class ModelMix(unittest.TestCase):
         main = T.claude_line("main", model=opus, inp=1, out=2, flat=3, read=4)
         self.transcript("p/session.jsonl", main, main)
         rows = []
-        for ident, kind in (("g", "code-gauntlet:judge"), ("s", "orchestration-kit:review-lens"),
+        for ident, kind in (("s", "orchestration-kit:review-lens"),
                             ("u", "general-purpose"), ("x", None)):
             turn = T.claude_line(ident, model=opus, inp=1, out=2, flat=3, read=4)
             self.transcript(f"p/session/subagents/workflows/wf_one/agent-{ident}.jsonl", turn, turn)
@@ -52,11 +52,11 @@ class ModelMix(unittest.TestCase):
         T.write_jsonl(str(self.ledger), [dict(first, outcome=None), first, second, second, unknown])
         result = self.render(full=True)
         line = result.splitlines()[0]
-        self.assertIn("main-turns=1 subagent-calls=4 codex-attempts=3 solved-tasks=2", line)
-        for path in ("driver", "gauntlet", "seated", "unseated", "other/unknown"):
+        self.assertIn("main-turns=1 subagent-calls=3 codex-attempts=3 solved-tasks=2", line)
+        for path in ("driver", "seated", "unseated", "other/unknown"):
             self.assertIn(path + "=10", line)
-        self.assertIn("coverage=40/50 unknown-subagent-calls=1 other-turns=0", line)
-        self.assertIn(opus + "=1/4/0", line)
+        self.assertIn("coverage=30/40 unknown-subagent-calls=1 other-turns=0", line)
+        self.assertIn(opus + "=1/3/0", line)
         self.assertIn(sol + "=0/0/2", line)
         self.assertIn("unknown=0/0/1", line)
         self.assertIn("gpt-6.1-terra=0/0/0", line)
@@ -91,7 +91,7 @@ class ModelMix(unittest.TestCase):
         self.transcript("unexpected.jsonl", T.claude_line("other", model="unknown-model"))
         self.dispatch_rows(dict(kind="agent", id="m", agent_type="general-purpose"),
                            dict(kind="agent", id="x", agent_type="orchestration-kit:review-lens"),
-                           dict(kind="agent", id="x", agent_type="code-gauntlet:review"))
+                           dict(kind="agent", id="x", agent_type="other-plugin:review"))
         result = self.render()
         self.assertIn("main-turns=0 subagent-calls=2", result)
         self.assertIn("mixed-subagents=1 unseated-Opus=1", result)
@@ -140,14 +140,11 @@ class ModelMix(unittest.TestCase):
         self.transcript("p/session/subagents/agent-s.jsonl",
                         T.claude_line("s", model=self.table["models"]["sonnet"]))
         self.dispatch_rows(dict(kind="agent", id="s", agent_type="orchestration-kit:review-lens"))
-        for session in ("driver", "gauntlet"):
-            self.transcript(f"p/{session}.jsonl",
-                            T.claude_line(session, model=self.table["models"]["sonnet"]))
-        T.write_jsonl(str(self.root / "state/gauntlet/repo/run/session.json"), [{"session_id": "gauntlet"}])
+        self.transcript("p/driver.jsonl", T.claude_line("driver", model=self.table["models"]["sonnet"]))
         result = self.render()
         self.assertIn("seated=30", result)
-        self.assertIn("driver=30 gauntlet=30", result)
-        self.assertIn("coverage=90/90", result)
+        self.assertIn("driver=30", result)
+        self.assertIn("coverage=60/60", result)
         self.assertIn("attribution=complete", result)
 
     def test_retired_rated_model_is_known_and_printed_only_with_usage(self):

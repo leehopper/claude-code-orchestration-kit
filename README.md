@@ -66,8 +66,8 @@ to `settings.json` yourself. With those rules in place, Codex runs start without
 Last, [set the usage conversion for your plan](docs/how-it-works.md#set-the-conversion-for-your-plan). The
 shipped figure is an estimate for ChatGPT Pro, and on a smaller plan the budget check would approve too much.
 
-To remove it, run these, then delete the text between the two lines in `~/.claude/CLAUDE.md` and any permission
-rules you added:
+To remove it, run these, then delete the text between the two lines in `~/.claude/CLAUDE.md`, any permission
+rules you added, the clone, and `~/.claude/orchestration-state/`, which holds your prompts, results and logs:
 
 ```bash
 claude plugin uninstall orchestration-kit@orchestration-kit
@@ -81,21 +81,24 @@ also run the launcher yourself. These examples assume you are in the clone:
 
 ```bash
 bin/codex-fleet --kind review --cwd ~/src/my-app --prompt "Review the last commit for bugs" \
-  --estimate-credits 50 --estimate-reason "first run, a high guess"
-bin/codex-fleet --resume <name> --prompt "Now check the tests"
+  --estimate-credits 50 --estimate-reason "first run, a guess"
+bin/codex-fleet --resume <name> --prompt "Now check the tests" \
+  --estimate-credits 50 --estimate-reason "first run, a guess"
 bin/agent-budget --live --brief
 ```
 
-A kind needs three finished runs before the kit can estimate from your own history. Until then each run asks for
-`--estimate-credits` and `--estimate-reason`. A credit is the unit OpenAI meters Codex in. The estimate is only
-compared with what is left of your week, so guess high. Each run prints its name when it starts, for `--resume`.
+A kind needs three successful runs on the same model family in the last 28 days before the kit can estimate from
+your own history. Until then each run, a resume included, asks for `--estimate-credits` and `--estimate-reason`.
+A credit is the unit OpenAI meters Codex in. The estimate is compared with what is left of your week, and a run
+that would not fit is refused, so guess a realistic upper figure and drop the two flags once you have history.
+Each run prints its name when it starts, for `--resume`.
 
 [How it works](docs/how-it-works.md) covers batches, write access, the ledger and the hooks.
 
 ## What it reads, writes and sends
 
-- It sends prompts to OpenAI through your own `codex` login, and to Anthropic through `claude`. It contacts
-  nothing else itself.
+- It sends prompts to OpenAI through your own `codex` login. The Claude subagents it describes run inside your
+  own Claude Code session. It contacts nothing else itself.
 - It reads your local Claude Code and Codex session files to count tokens.
 - It keeps its ledger and logs in `~/.claude/orchestration-state/`, on your machine.
 - Its hooks run in every Claude Code session while the plugin is enabled. They log subagent and Codex

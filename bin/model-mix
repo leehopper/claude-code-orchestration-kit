@@ -15,7 +15,7 @@ LEGACY_AGENTS = tuple((
     "executor final-judge fix-hard fix-mechanical fix-mid fold gauntlet-review recall recon-large "
     "recon-small records-draft red-team refute-lens review-lens skeptic summarizer validator"
 ).split())
-PATHS = ("driver", "gauntlet", "seated", "unseated", "other/unknown")
+PATHS = ("driver", "seated", "unseated", "other/unknown")
 
 
 def model_mix(*, projects=None, ledger=None, now=None, full=False, dispatch=None):
@@ -37,9 +37,6 @@ def model_mix(*, projects=None, ledger=None, now=None, full=False, dispatch=None
     invalid = (sum(bool(B._row_error(r)) for r in B._jsonl(ledger, errors, None))
                if Path(ledger).exists() else 0)
     errors["malformed_rows"] += invalid
-    gauntlets = {r["session_id"] for p in Path(fleet.state_dir(), "gauntlet").glob("*/*/session.json")
-                 for r in B._jsonl(p, errors, None) if isinstance(r, dict)
-                 and isinstance(r.get("session_id"), str)}
     for path in sorted(dispatch.glob("*.jsonl")):
         for row in B._jsonl(path, errors, None):
             if isinstance(row, dict) and row.get("kind") == "agent" and isinstance(row.get("id"), str):
@@ -58,7 +55,7 @@ def model_mix(*, projects=None, ledger=None, now=None, full=False, dispatch=None
         model = call["model"] if call["model"] in models else "unknown"
         path = "other/unknown"
         if len(parts) == 2:
-            path = "gauntlet" if Path(parts[1]).stem in gauntlets else "driver"
+            path = "driver"
             main += 1
             models[model][0] += 1
         elif len(parts) >= 4 and parts[2] == "subagents" and Path(parts[-1]).stem.startswith("agent-"):
@@ -67,8 +64,7 @@ def model_mix(*, projects=None, ledger=None, now=None, full=False, dispatch=None
             kinds = types.get(key, set())
             kind = next(iter(kinds)) if len(kinds) == 1 else None
             if kind:
-                path = "gauntlet" if kind.startswith("code-gauntlet:") else (
-                    "seated" if kind in seated else "unseated")
+                path = "seated" if kind in seated else "unseated"
         else:
             other += 1
         for field in FIELDS:
@@ -77,7 +73,7 @@ def model_mix(*, projects=None, ledger=None, now=None, full=False, dispatch=None
         for model in {m if m in models else "unknown" for m in used}:
             models[model][1] += 1
         kinds = types.get(key, set())
-        if len(kinds) == 1 and not next(iter(kinds)).startswith("code-gauntlet:") and not kinds & seated:
+        if len(kinds) == 1 and not kinds & seated:
             unseated_opus += int(any(m.startswith("claude-opus-") for m in used))
     for group in codex["by_model"]:
         model = group["model"] if group["model"] in models else "unknown"
