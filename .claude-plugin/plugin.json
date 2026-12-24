@@ -1,7 +1,7 @@
 {
   "name": "orchestration-kit",
   "displayName": "Orchestration Kit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Bring Codex into Claude Code: which model fits each task, a launcher that prices every run, and a budget check before a large batch.",
   "author": {
     "name": "Lee Hopper",

@@ -39,8 +39,8 @@ class PremiumReminder(unittest.TestCase):
                     "okit: premium check: %s (and its folder) may meet a premium trigger "
                     "(irreversible change, "
                     "public interface, a design later slices depend on, routing or pricing, "
-                    "a multi-session plan). If it does, a clean Fable or Astra pass may earn its cost; "
-                    "it needs no one's yes. If not, carry on." % path
+                    "a multi-session plan). If it does, a clean Fable or Astra pass may earn its cost. "
+                    "If not, carry on." % path
                 )
                 self.assertEqual({"hookSpecificOutput": {"hookEventName": "PostToolUse",
                                                        "additionalContext": expected}},

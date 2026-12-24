@@ -66,19 +66,29 @@ to `settings.json` yourself. With those rules in place, Codex runs start without
 Last, [set the usage conversion for your plan](docs/how-it-works.md#set-the-conversion-for-your-plan). The
 shipped figure is an estimate for ChatGPT Pro, and on a smaller plan the budget check would approve too much.
 
+To remove it, run these, then delete the text between the two lines in `~/.claude/CLAUDE.md` and any permission
+rules you added:
+
+```bash
+claude plugin uninstall orchestration-kit@orchestration-kit
+claude plugin marketplace remove orchestration-kit
+```
+
 ## Use
 
 Ask in plain words, such as "have Codex review this branch", and Claude Code loads the plugin's skill. You can
 also run the launcher yourself. These examples assume you are in the clone:
 
 ```bash
-bin/codex-fleet --kind review --cwd ~/src/my-app --prompt "Review the last commit for bugs"
+bin/codex-fleet --kind review --cwd ~/src/my-app --prompt "Review the last commit for bugs" \
+  --estimate-credits 50 --estimate-reason "first run, a high guess"
 bin/codex-fleet --resume <name> --prompt "Now check the tests"
 bin/agent-budget --live --brief
 ```
 
-The first run of a kind has no history to estimate from, so it asks for `--estimate-credits` and
-`--estimate-reason`.
+A kind needs three finished runs before the kit can estimate from your own history. Until then each run asks for
+`--estimate-credits` and `--estimate-reason`. A credit is the unit OpenAI meters Codex in. The estimate is only
+compared with what is left of your week, so guess high. Each run prints its name when it starts, for `--resume`.
 
 [How it works](docs/how-it-works.md) covers batches, write access, the ledger and the hooks.
 

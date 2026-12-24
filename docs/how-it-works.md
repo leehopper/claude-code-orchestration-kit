@@ -77,6 +77,4 @@ The plugin's hooks never block a tool call.
 ## Other tools
 
 - `bin/evidence` reports what changed between two commits and the results of the gate commands you name.
-- `bin/gauntlet-review` runs [Code Gauntlet](https://github.com/liatrio-labs/claude-code-gauntlet) headless on
-  a pull request. It needs that plugin.
 - `bin/check-paths` and the hooks in `.githooks/` refuse credentials, ledgers and transcripts in commits.

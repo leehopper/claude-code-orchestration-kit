@@ -33,7 +33,7 @@ PLUGIN_ID = "orchestration-kit@" + MARKETPLACE
 CLAUDE_MIN = (2, 1, 354)
 CODEX_MIN = (0, 155, 0)
 CODEX_BUILTIN = (None, "openai", "oss", "ollama", "lmstudio")  # local providers never carry the login
-KIT_COMMANDS = ("codex-fleet", "gauntlet-review", "reconcile", "agent-budget", "seat",
+KIT_COMMANDS = ("codex-fleet", "reconcile", "agent-budget", "seat",
                 "model-mix", "claude-pace", "kind")
 ROOT_WARNING = "CLAUDE.md at the plugin root is not loaded"
 PROGRAMS = ("claude", "codex", "git", "plutil")
@@ -48,8 +48,8 @@ NOT_WRITTEN = ("%s: the block was not written (%s). The plugin step already ran,
                "installed; fix the cause and re-run bootstrap to write the block.")
 HOOK_NOTICE = ("notice: once installed, okit-hook runs in every session in every repo, "
                "and logs its Agent, Workflow and Bash calls on this machine only, under "
-               "~/.claude/orchestration-state/; with the patch applied, codex-fleet and "
-               "gauntlet-review no longer prompt before Codex spend or a headless claude -p.")
+               "~/.claude/orchestration-state/; with the patch applied, codex-fleet "
+               "no longer prompts before Codex spend.")
 
 
 class Stop(Exception):

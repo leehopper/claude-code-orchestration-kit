@@ -11,7 +11,7 @@ from test_hooks import ALARMS
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = ["bin/" + name for name in ("bootstrap", "check-paths", "claude-pace", "codex-fleet",
-           "codex_native.py", "evidence", "gauntlet-review", "kind", "model-mix", "reconcile", "seat")]
+           "codex_native.py", "evidence", "kind", "model-mix", "reconcile", "seat")]
 SCRIPTS += ["hooks/okit-hook", "hooks/premium-reminder"]
 
 
